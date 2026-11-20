@@ -1,0 +1,14 @@
+<!--
+  index.html is the home page.
+  "extends" means: start from layout.html, then fill in the blocks it leaves open.
+-->
+{% extends "layout.html" %}
+
+<!-- Replace the tab title from layout.html. -->
+{% block title %}Home | HSA Tutoring{% endblock %}
+
+<!-- Everything in this block goes inside <main> in layout.html. -->
+{% block main %}
+    <h1>Hello HSA</h1>
+    <p>The skeleton is running. Next up: the database and dummy data.</p>
+{% endblock %}

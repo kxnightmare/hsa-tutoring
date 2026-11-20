@@ -1,0 +1,29 @@
+# .gitignore lists files and folders git should NEVER track.
+# Anything matching a line here will not be staged, committed, or pushed to GitHub.
+# Lines starting with # are comments.
+
+# --- Secrets ---
+# The real .env holds the SECRET_KEY and any future passwords or API keys.
+# It must never reach GitHub. (.env.example IS committed, because it has no real values.)
+.env
+
+# --- Python virtual environment ---
+# The venv folder holds installed packages. It is big and machine-specific,
+# and anyone can rebuild it from requirements.txt, so it is not committed.
+venv/
+.venv/
+
+# --- Python cache files ---
+# Python auto-creates these compiled files to run faster. They are clutter.
+__pycache__/
+*.pyc
+
+# --- Database files ---
+# The SQLite database is a single file. It gets rebuilt from the seed script,
+# and later could hold personal data, so it stays out of git.
+*.db
+*.sqlite3
+
+# --- Mac clutter ---
+# macOS drops this hidden file into folders. It is useless here.
+.DS_Store

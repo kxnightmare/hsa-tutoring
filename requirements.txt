@@ -1,0 +1,10 @@
+# requirements.txt lists the Python packages this project needs, with exact versions.
+# Pinning versions (==) means everyone gets the same code, so "works on my machine" problems are rarer.
+# Install them inside the virtual environment with:
+#   pip install -r requirements.txt
+
+# Flask: the web framework that handles URLs, requests, sessions, and templates.
+Flask==3.1.3
+
+# python-dotenv: reads the .env file so secrets live outside the code.
+python-dotenv==1.2.4

@@ -1,0 +1,37 @@
+/* styles.css controls how every page looks. Kept minimal for now; more styling comes as pages are added. */
+
+/* Page-wide defaults: a clean system font, no default browser margin, dark gray text on off-white. */
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    margin: 0;
+    color: #222;
+    background: #fafafa;
+}
+
+/* The top nav bar: crimson background with space around the content. */
+.nav {
+    background: #a51c30;
+    padding: 1rem 1.5rem;
+}
+
+/* The "HSA Tutoring" link in the nav: white, bold, no underline. */
+.nav .brand {
+    color: white;
+    font-weight: bold;
+    text-decoration: none;
+}
+
+/* The main content area: centered, never wider than 900px, with padding so text is not flush to the edge. */
+.container {
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 2rem 1.5rem;
+}
+
+/* The footer: small gray centered text. */
+.footer {
+    text-align: center;
+    color: #777;
+    font-size: 0.85rem;
+    padding: 2rem 1rem;
+}
