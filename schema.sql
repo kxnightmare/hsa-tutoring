@@ -20,6 +20,15 @@ PRAGMA foreign_keys = ON;
 -- This is only safe because the database holds placeholder data that the seed script recreates.
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
+-- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS reviews;
+DROP TABLE IF EXISTS sessions;
+DROP TABLE IF EXISTS purchases;
+DROP TABLE IF EXISTS package_tutors;
+DROP TABLE IF EXISTS packages;
+DROP TABLE IF EXISTS availability_slots;
+DROP TABLE IF EXISTS tutor_subjects;
+DROP TABLE IF EXISTS subjects;
 DROP TABLE IF EXISTS tutor_profiles;
 DROP TABLE IF EXISTS users;
 
@@ -218,4 +227,571 @@ AFTER UPDATE ON tutor_profiles
 FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
 BEGIN
     UPDATE tutor_profiles SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = NEW.user_id;
+END;
+
+
+-- ============================================================
+-- subjects: the master list of subjects tutors can teach (Calculus, SAT Math, Spanish, ...).
+-- Each subject is stored ONCE, so search can group tutors by subject and a CRM can count sessions per subject.
+-- ============================================================
+
+CREATE TABLE subjects (
+    -- id: unique number for each subject, never reused.
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- name: UNIQUE COLLATE NOCASE means "Calculus" and "calculus" count as the same subject.
+    -- Same text rules as a person's name (trimmed, no tabs or line breaks, no spreadsheet formulas).
+    -- 60 characters is plenty: a long real one is "AP Computer Science Principles" (30).
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (
+        name = trim(name) AND length(name) BETWEEN 1 AND 60 AND instr(name, char(0)) = 0
+        AND NOT (name GLOB '*[' || char(9, 10, 13) || ']*') AND substr(name, 1, 1) NOT IN ('=', '+', '@')
+    ),
+
+    -- status: 'active' means offered now, 'retired' means no longer offered. Subjects are never deleted.
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'retired')),
+
+    -- Timestamps, same rules as every table.
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+-- Subjects are retired, never deleted.
+CREATE TRIGGER subjects_no_delete
+BEFORE DELETE ON subjects
+BEGIN
+    SELECT RAISE(ABORT, 'Subjects are never deleted. Set status to retired instead.');
+END;
+
+-- Keep updated_at current automatically.
+CREATE TRIGGER subjects_touch_updated_at
+AFTER UPDATE ON subjects
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE subjects SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
+END;
+
+
+-- ============================================================
+-- tutor_subjects: which tutor teaches which subject.
+-- This is a "link table": each row connects one tutor to one subject.
+-- A tutor can teach many subjects, and a subject can have many tutors (a "many-to-many" relationship).
+-- ============================================================
+
+CREATE TABLE tutor_subjects (
+    -- The tutor. Points at tutor_profiles, so only real tutors with a profile can be linked.
+    tutor_id INTEGER NOT NULL REFERENCES tutor_profiles(user_id),
+
+    -- The subject. Points at subjects.
+    subject_id INTEGER NOT NULL REFERENCES subjects(id),
+
+    -- 'active' while the tutor teaches it, 'removed' after they stop. Rows are never deleted.
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- A primary key made of TWO columns: the same tutor + subject pair can only appear once.
+    PRIMARY KEY (tutor_id, subject_id)
+);
+
+-- A tutor cannot newly take on a subject that has been retired.
+CREATE TRIGGER tutor_subjects_active_subject_only
+BEFORE INSERT ON tutor_subjects
+FOR EACH ROW WHEN (SELECT status FROM subjects WHERE id = NEW.subject_id) IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'Tutors can only be linked to active subjects.');
+END;
+
+CREATE TRIGGER tutor_subjects_no_delete
+BEFORE DELETE ON tutor_subjects
+BEGIN
+    SELECT RAISE(ABORT, 'Tutor subjects are never deleted. Set status to removed instead.');
+END;
+
+CREATE TRIGGER tutor_subjects_touch_updated_at
+AFTER UPDATE ON tutor_subjects
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE tutor_subjects SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE tutor_id = NEW.tutor_id AND subject_id = NEW.subject_id;
+END;
+
+
+-- ============================================================
+-- availability_slots: one-hour blocks when a tutor is free to be booked.
+-- Tutors add and remove their own slots (milestone 7). Students book an open slot (milestone 5).
+-- ============================================================
+
+CREATE TABLE availability_slots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- The tutor who is available.
+    tutor_id INTEGER NOT NULL REFERENCES tutor_profiles(user_id),
+
+    -- When the slot starts, in UTC. It must start exactly on the hour (minutes and seconds are 00:00).
+    start_at TEXT NOT NULL CHECK (
+        start_at IS strftime('%Y-%m-%dT%H:%M:%SZ', start_at) AND strftime('%M:%S', start_at) = '00:00'
+    ),
+
+    -- When the slot ends. Slots are always exactly one hour, so end_at must equal start_at + 1 hour.
+    end_at TEXT NOT NULL CHECK (end_at IS strftime('%Y-%m-%dT%H:%M:%SZ', start_at, '+1 hour')),
+
+    -- 'open' can be booked, 'booked' is taken, 'removed' means the tutor took it back.
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'booked', 'removed')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+-- A tutor cannot have two live slots starting at the same time.
+-- This is a "partial unique index": the rule only applies to rows WHERE status is not 'removed',
+-- so a tutor can remove a slot and later add the same time again.
+CREATE UNIQUE INDEX availability_slots_one_per_hour
+ON availability_slots (tutor_id, start_at) WHERE status <> 'removed';
+
+CREATE TRIGGER availability_slots_no_delete
+BEFORE DELETE ON availability_slots
+BEGIN
+    SELECT RAISE(ABORT, 'Slots are never deleted. Set status to removed instead.');
+END;
+
+CREATE TRIGGER availability_slots_touch_updated_at
+AFTER UPDATE ON availability_slots
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE availability_slots SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
+END;
+
+
+-- ============================================================
+-- packages: the catalog of things a student can buy, like "SAT Private Tutoring, 10 hours".
+-- Matches the Packages page in the current CRM. Payment happens in Shopify, not here.
+-- ============================================================
+
+CREATE TABLE packages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- name: unique, ignoring capital letters, with the usual text rules.
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (
+        name = trim(name) AND length(name) BETWEEN 1 AND 100 AND instr(name, char(0)) = 0
+        AND NOT (name GLOB '*[' || char(9, 10, 13) || ']*') AND substr(name, 1, 1) NOT IN ('=', '+', '@')
+    ),
+
+    -- description: optional longer text shown to students. Line breaks are fine here.
+    description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 1000 AND instr(description, char(0)) = 0),
+
+    -- minutes_included: how much tutoring one purchase gives. Stored as whole minutes, not hours,
+    -- because decimals like 0.67 hours cause rounding errors. 600 minutes = 10 hours.
+    -- Capped at 200 hours (12,000 minutes) to catch typos like an extra zero.
+    minutes_included INTEGER NOT NULL CHECK (typeof(minutes_included) = 'integer' AND minutes_included BETWEEN 1 AND 12000),
+
+    -- price_cents: the price in cents ($450.00 is 45000), again to avoid decimal rounding. 0 means free.
+    price_cents INTEGER NOT NULL DEFAULT 0 CHECK (typeof(price_cents) = 'integer' AND price_cents >= 0),
+
+    -- external_product_id: the matching product's id in Shopify, so the two systems can be lined up.
+    -- Optional, but no two packages can point at the same Shopify product.
+    external_product_id TEXT UNIQUE CHECK (
+        external_product_id IS NULL
+        OR (length(external_product_id) BETWEEN 1 AND 100 AND NOT (external_product_id GLOB '*[' || char(9, 10, 13, 32) || ']*'))
+    ),
+
+    -- 'active' is for sale, 'retired' is not (the CRM calls this "Deprecated").
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'retired')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+CREATE TRIGGER packages_no_delete
+BEFORE DELETE ON packages
+BEGIN
+    SELECT RAISE(ABORT, 'Packages are never deleted. Set status to retired instead.');
+END;
+
+CREATE TRIGGER packages_touch_updated_at
+AFTER UPDATE ON packages
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE packages SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
+END;
+
+
+-- ============================================================
+-- package_tutors: which tutors may teach which package (the CRM's "Assign Hosts" button).
+-- Another link table, like tutor_subjects.
+-- ============================================================
+
+CREATE TABLE package_tutors (
+    package_id INTEGER NOT NULL REFERENCES packages(id),
+    tutor_id INTEGER NOT NULL REFERENCES tutor_profiles(user_id),
+
+    -- 'active' while assigned, 'removed' after being unassigned.
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- Each package + tutor pair appears once.
+    PRIMARY KEY (package_id, tutor_id)
+);
+
+CREATE TRIGGER package_tutors_no_delete
+BEFORE DELETE ON package_tutors
+BEGIN
+    SELECT RAISE(ABORT, 'Package assignments are never deleted. Set status to removed instead.');
+END;
+
+CREATE TRIGGER package_tutors_touch_updated_at
+AFTER UPDATE ON package_tutors
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE package_tutors SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE package_id = NEW.package_id AND tutor_id = NEW.tutor_id;
+END;
+
+
+-- ============================================================
+-- purchases: one row each time a student buys a package (the CRM's "Purchases" page).
+-- The purchase holds that student's balance of minutes for that package.
+-- ============================================================
+
+CREATE TABLE purchases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- Who bought it (must be a student, checked by a trigger below) and what they bought.
+    student_id INTEGER NOT NULL REFERENCES users(id),
+    package_id INTEGER NOT NULL REFERENCES packages(id),
+
+    -- minutes_purchased: copied from the package at the moment of purchase,
+    -- so changing the package later does not change what this student already paid for.
+    minutes_purchased INTEGER NOT NULL CHECK (typeof(minutes_purchased) = 'integer' AND minutes_purchased > 0),
+
+    -- minutes_adjusted: admin corrections (the CRM's "Update hours"). Can be negative to take minutes away.
+    minutes_adjusted INTEGER NOT NULL DEFAULT 0 CHECK (typeof(minutes_adjusted) = 'integer'),
+
+    -- minutes_used: how many minutes booked sessions have used. Triggers on sessions keep this up to date.
+    minutes_used INTEGER NOT NULL DEFAULT 0 CHECK (typeof(minutes_used) = 'integer' AND minutes_used >= 0),
+
+    -- external_order_id: the Shopify order number, so purchases can be matched with Shopify. Optional but unique.
+    external_order_id TEXT UNIQUE CHECK (
+        external_order_id IS NULL
+        OR (length(external_order_id) BETWEEN 1 AND 100 AND NOT (external_order_id GLOB '*[' || char(9, 10, 13, 32) || ']*'))
+    ),
+
+    -- 'active' can be used to book, 'revoked' cannot (the CRM's "Revoke" action).
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+
+    -- When the purchase happened (can differ from created_at when importing older Shopify orders).
+    purchased_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        purchased_at IS strftime('%Y-%m-%dT%H:%M:%SZ', purchased_at)
+    ),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- Table-wide rules (SQLite requires these after all the columns):
+    -- The balance can never go below zero: used minutes cannot exceed purchased + adjusted.
+    -- (Minutes remaining is not stored. It is always calculated as purchased + adjusted - used,
+    -- so it can never get out of sync with the other three numbers.)
+    CHECK (minutes_used <= minutes_purchased + minutes_adjusted)
+);
+
+-- Only students can own purchases.
+CREATE TRIGGER purchases_students_only
+BEFORE INSERT ON purchases
+FOR EACH ROW WHEN (SELECT role FROM users WHERE id = NEW.student_id) IS NOT 'student'
+BEGIN
+    SELECT RAISE(ABORT, 'Only students can own purchases.');
+END;
+
+-- A purchase cannot be moved to a different student or package after the fact.
+CREATE TRIGGER purchases_owner_is_fixed
+BEFORE UPDATE OF student_id, package_id ON purchases
+FOR EACH ROW WHEN NEW.student_id IS NOT OLD.student_id OR NEW.package_id IS NOT OLD.package_id
+BEGIN
+    SELECT RAISE(ABORT, 'A purchase cannot be moved to another student or package.');
+END;
+
+CREATE TRIGGER purchases_no_delete
+BEFORE DELETE ON purchases
+BEGIN
+    SELECT RAISE(ABORT, 'Purchases are never deleted. Set status to revoked instead.');
+END;
+
+CREATE TRIGGER purchases_touch_updated_at
+AFTER UPDATE ON purchases
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE purchases SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
+END;
+
+
+-- ============================================================
+-- sessions: one booked tutoring session between a tutor and a student.
+-- Booking a session uses minutes from the student's purchase. Cancelling gives them back.
+-- ============================================================
+
+CREATE TABLE sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- Who is meeting, and which purchase pays for it.
+    tutor_id INTEGER NOT NULL REFERENCES tutor_profiles(user_id),
+    student_id INTEGER NOT NULL REFERENCES users(id),
+    purchase_id INTEGER NOT NULL REFERENCES purchases(id),
+
+    -- When it starts (UTC) and how long it lasts, in minutes (15 minutes to 4 hours).
+    start_at TEXT NOT NULL CHECK (start_at IS strftime('%Y-%m-%dT%H:%M:%SZ', start_at)),
+    minutes INTEGER NOT NULL CHECK (typeof(minutes) = 'integer' AND minutes BETWEEN 15 AND 240),
+
+    -- end_at must equal start_at + minutes, so the three values can never disagree.
+    end_at TEXT NOT NULL CHECK (end_at IS strftime('%Y-%m-%dT%H:%M:%SZ', start_at, '+' || minutes || ' minutes')),
+
+    -- type: online or in person (matches the CRM's Type column).
+    type TEXT NOT NULL CHECK (type IN ('online', 'in_person')),
+
+    -- location: where an in-person session happens. Required for in-person, optional for online.
+    location TEXT CHECK (
+        location IS NULL
+        OR (location = trim(location) AND length(location) BETWEEN 1 AND 200 AND instr(location, char(0)) = 0
+            AND NOT (location GLOB '*[' || char(9, 10, 13) || ']*'))
+    ),
+
+    -- meeting_link: the Zoom (or similar) link for the dashboard "Join" button. https only, same reason as photo_url.
+    meeting_link TEXT CHECK (
+        meeting_link IS NULL
+        OR (meeting_link LIKE 'https://%' AND length(meeting_link) <= 500 AND NOT (meeting_link GLOB '*[' || char(9, 10, 13, 32) || ']*'))
+    ),
+
+    -- status: matches the CRM's session tabs. ('In-Progress' is not stored: it is just
+    -- an upcoming session whose start time has passed, which the website can work out.)
+    status TEXT NOT NULL DEFAULT 'upcoming' CHECK (status IN ('upcoming', 'completed', 'missed', 'cancelled')),
+
+    -- Who cancelled and when. Both must be filled in for a cancelled session, and both empty otherwise.
+    -- This gives the "student-cancelled vs tutor-cancelled" counts on the admin wishlist.
+    cancelled_by TEXT CHECK (cancelled_by IN ('student', 'tutor', 'admin')),
+    cancelled_at TEXT CHECK (cancelled_at IS NULL OR cancelled_at IS strftime('%Y-%m-%dT%H:%M:%SZ', cancelled_at)),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- Table-wide rules (SQLite requires these after all the columns):
+    -- An in-person session must have a location.
+    CHECK (type = 'online' OR location IS NOT NULL),
+    -- A cancelled session must say who cancelled and when; any other session must leave both empty.
+    CHECK ((status = 'cancelled') = (cancelled_by IS NOT NULL) AND (cancelled_by IS NULL) = (cancelled_at IS NULL))
+);
+
+-- Checks that run before a session is booked. Each one cancels the booking with a clear message.
+-- (Times are compared as text. That works because every time has the exact same format, so
+-- alphabetical order is the same as time order.)
+CREATE TRIGGER sessions_check_booking
+BEFORE INSERT ON sessions
+FOR EACH ROW
+BEGIN
+    -- The student must be an active student.
+    SELECT RAISE(ABORT, 'Sessions can only be booked for an active student.')
+    WHERE (SELECT role || ':' || status FROM users WHERE id = NEW.student_id) IS NOT 'student:active';
+
+    -- The tutor must be approved, and their account active.
+    SELECT RAISE(ABORT, 'Sessions can only be booked with an approved, active tutor.')
+    WHERE (SELECT approval_status FROM tutor_profiles WHERE user_id = NEW.tutor_id) IS NOT 'approved'
+       OR (SELECT status FROM users WHERE id = NEW.tutor_id) IS NOT 'active';
+
+    -- The purchase must belong to this student and still be active.
+    SELECT RAISE(ABORT, 'The purchase must be active and belong to this student.')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM purchases WHERE id = NEW.purchase_id AND student_id = NEW.student_id AND status = 'active'
+    );
+
+    -- The tutor must be assigned to the package that was purchased.
+    SELECT RAISE(ABORT, 'This tutor is not assigned to the package for this purchase.')
+    WHERE NOT EXISTS (
+        SELECT 1 FROM package_tutors pt JOIN purchases p ON p.package_id = pt.package_id
+        WHERE p.id = NEW.purchase_id AND pt.tutor_id = NEW.tutor_id AND pt.status = 'active'
+    );
+END;
+
+-- No double booking: a live (not cancelled) session cannot overlap another live session
+-- for the same tutor or the same student. Two sessions overlap when each starts before the other ends.
+-- This runs when a session is booked, and when a cancelled session is brought back.
+CREATE TRIGGER sessions_no_overlap_insert
+BEFORE INSERT ON sessions
+FOR EACH ROW WHEN NEW.status <> 'cancelled'
+BEGIN
+    SELECT RAISE(ABORT, 'Double booking: this time overlaps another session for the tutor or the student.')
+    WHERE EXISTS (
+        SELECT 1 FROM sessions s
+        WHERE s.status <> 'cancelled'
+          AND (s.tutor_id = NEW.tutor_id OR s.student_id = NEW.student_id)
+          AND s.start_at < NEW.end_at AND s.end_at > NEW.start_at
+    );
+END;
+
+CREATE TRIGGER sessions_no_overlap_uncancel
+BEFORE UPDATE OF status ON sessions
+FOR EACH ROW WHEN OLD.status = 'cancelled' AND NEW.status <> 'cancelled'
+BEGIN
+    SELECT RAISE(ABORT, 'Double booking: this time overlaps another session for the tutor or the student.')
+    WHERE EXISTS (
+        SELECT 1 FROM sessions s
+        WHERE s.id <> NEW.id AND s.status <> 'cancelled'
+          AND (s.tutor_id = NEW.tutor_id OR s.student_id = NEW.student_id)
+          AND s.start_at < NEW.end_at AND s.end_at > NEW.start_at
+    );
+END;
+
+-- After booking:
+--   1. Take the session's minutes out of the purchase. If the student does not have enough minutes left,
+--      the purchases CHECK fails and the whole booking is cancelled.
+--   2. Mark every open slot of this tutor that overlaps the session as booked
+--      (a 2-hour session covers two 1-hour slots).
+CREATE TRIGGER sessions_after_booking
+AFTER INSERT ON sessions
+FOR EACH ROW WHEN NEW.status <> 'cancelled'
+BEGIN
+    UPDATE purchases SET minutes_used = minutes_used + NEW.minutes WHERE id = NEW.purchase_id;
+    UPDATE availability_slots SET status = 'booked'
+    WHERE tutor_id = NEW.tutor_id AND status = 'open' AND start_at < NEW.end_at AND end_at > NEW.start_at;
+END;
+
+-- After cancelling:
+--   1. Give the minutes back to the purchase.
+--   2. Reopen the tutor's booked slots for that time, unless another live session still covers the slot.
+CREATE TRIGGER sessions_after_cancel
+AFTER UPDATE OF status ON sessions
+FOR EACH ROW WHEN OLD.status <> 'cancelled' AND NEW.status = 'cancelled'
+BEGIN
+    UPDATE purchases SET minutes_used = minutes_used - OLD.minutes WHERE id = OLD.purchase_id;
+    UPDATE availability_slots SET status = 'open'
+    WHERE tutor_id = OLD.tutor_id AND status = 'booked' AND start_at < OLD.end_at AND end_at > OLD.start_at
+      AND NOT EXISTS (
+          SELECT 1 FROM sessions s
+          WHERE s.tutor_id = OLD.tutor_id AND s.id <> OLD.id AND s.status <> 'cancelled'
+            AND s.start_at < availability_slots.end_at AND s.end_at > availability_slots.start_at
+      );
+END;
+
+-- After un-cancelling (bringing a cancelled session back): take the minutes and the slots again.
+CREATE TRIGGER sessions_after_uncancel
+AFTER UPDATE OF status ON sessions
+FOR EACH ROW WHEN OLD.status = 'cancelled' AND NEW.status <> 'cancelled'
+BEGIN
+    UPDATE purchases SET minutes_used = minutes_used + NEW.minutes WHERE id = NEW.purchase_id;
+    UPDATE availability_slots SET status = 'booked'
+    WHERE tutor_id = NEW.tutor_id AND status = 'open' AND start_at < NEW.end_at AND end_at > NEW.start_at;
+END;
+
+-- Who, when, how long, and which purchase are fixed once booked.
+-- To reschedule, cancel the session and book a new one, so the minutes math always stays correct.
+CREATE TRIGGER sessions_booking_is_fixed
+BEFORE UPDATE OF tutor_id, student_id, purchase_id, start_at, minutes, end_at ON sessions
+FOR EACH ROW WHEN NEW.tutor_id IS NOT OLD.tutor_id OR NEW.student_id IS NOT OLD.student_id
+    OR NEW.purchase_id IS NOT OLD.purchase_id OR NEW.start_at IS NOT OLD.start_at
+    OR NEW.minutes IS NOT OLD.minutes OR NEW.end_at IS NOT OLD.end_at
+BEGIN
+    SELECT RAISE(ABORT, 'A booked session cannot be changed. Cancel it and book a new one instead.');
+END;
+
+CREATE TRIGGER sessions_no_delete
+BEFORE DELETE ON sessions
+BEGIN
+    SELECT RAISE(ABORT, 'Sessions are never deleted. Set status to cancelled instead.');
+END;
+
+CREATE TRIGGER sessions_touch_updated_at
+AFTER UPDATE ON sessions
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE sessions SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
+END;
+
+
+-- ============================================================
+-- reviews: ratings after a completed session, in both directions (student reviews tutor,
+-- tutor reviews student), matching the two review tabs in the current CRM.
+-- ============================================================
+
+CREATE TABLE reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- The session being reviewed.
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+
+    -- Which direction this review goes.
+    direction TEXT NOT NULL CHECK (direction IN ('student_to_tutor', 'tutor_to_student')),
+
+    -- A whole-number star rating from 1 to 5.
+    rating INTEGER NOT NULL CHECK (typeof(rating) = 'integer' AND rating BETWEEN 1 AND 5),
+
+    -- Optional written comment. Line breaks are fine.
+    comment TEXT NOT NULL DEFAULT '' CHECK (length(comment) <= 2000 AND instr(comment, char(0)) = 0),
+
+    -- 'visible' shows publicly (for student_to_tutor reviews), 'hidden' lets an admin hide one without deleting it.
+    status TEXT NOT NULL DEFAULT 'visible' CHECK (status IN ('visible', 'hidden')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- One review per session per direction.
+    UNIQUE (session_id, direction)
+);
+
+-- Only completed sessions can be reviewed.
+CREATE TRIGGER reviews_completed_sessions_only
+BEFORE INSERT ON reviews
+FOR EACH ROW WHEN (SELECT status FROM sessions WHERE id = NEW.session_id) IS NOT 'completed'
+BEGIN
+    SELECT RAISE(ABORT, 'Only completed sessions can be reviewed.');
+END;
+
+-- A review stays attached to its session and direction.
+CREATE TRIGGER reviews_target_is_fixed
+BEFORE UPDATE OF session_id, direction ON reviews
+FOR EACH ROW WHEN NEW.session_id IS NOT OLD.session_id OR NEW.direction IS NOT OLD.direction
+BEGIN
+    SELECT RAISE(ABORT, 'A review cannot be moved to another session or direction.');
+END;
+
+CREATE TRIGGER reviews_no_delete
+BEFORE DELETE ON reviews
+BEGIN
+    SELECT RAISE(ABORT, 'Reviews are never deleted. Set status to hidden instead.');
+END;
+
+CREATE TRIGGER reviews_touch_updated_at
+AFTER UPDATE ON reviews
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE reviews SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
 END;

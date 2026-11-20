@@ -1,0 +1,246 @@
+# seed.py rebuilds the database and fills it with FAKE dummy data for development.
+# Every person here is made up, and every email uses example.edu (a domain reserved for examples),
+# so nothing in this file is real HSA data.
+#
+# Run it from the project folder with:
+#   venv/bin/python seed.py
+#
+# WARNING: this erases everything in the database first.
+#
+# Every dummy account (students, tutors, and the admin) logs in with the password in DEV_PASSWORD below.
+# It is only for local testing with fake accounts and must never be used for anything real.
+
+# datetime and timedelta do date math. timezone.utc marks a time as UTC.
+from datetime import datetime, timedelta, timezone
+
+# ZoneInfo knows Boston's time zone rules, including daylight saving time.
+from zoneinfo import ZoneInfo
+
+# werkzeug comes with Flask. generate_password_hash scrambles a password before it is stored.
+from werkzeug.security import generate_password_hash
+
+# The app (for its settings) and the db helper.
+import db
+from app import app
+
+# The shared password for every dummy account (development only).
+DEV_PASSWORD = "dev-password-123"
+
+# Boston's time zone, used to pick sensible local tutoring hours before converting them to UTC.
+BOSTON = ZoneInfo("America/New_York")
+
+# The format every timestamp in the database uses, like 2026-11-20T20:00:00Z.
+UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def boston_to_utc(day, hour):
+    """Turn a date plus a Boston hour on a 24-hour clock (16 means 4 PM) into a UTC timestamp string."""
+    # Build the time as Boston local time, then convert it to UTC for storage.
+    local = datetime(day.year, day.month, day.day, hour, 0, 0, tzinfo=BOSTON)
+    return local.astimezone(timezone.utc).strftime(UTC_FORMAT)
+
+
+def add_user(password_hash, role, first, last, email, student_number=None):
+    """Insert one user with the given password hash and return the new id."""
+    return db.execute(
+        "INSERT INTO users (role, first_name, last_name, email, password_hash, student_number) VALUES (?, ?, ?, ?, ?, ?)",
+        (role, first, last, email, password_hash, student_number),
+    )
+
+
+def main():
+    # Hash the dev password ONCE (hashing is slow on purpose, which protects real passwords),
+    # then reuse that hash for every dummy account.
+    password_hash = generate_password_hash(DEV_PASSWORD)
+
+    # Today in Boston, used as the anchor for past and future sessions.
+    today = datetime.now(BOSTON).date()
+
+    # --- Start from an empty database ---
+    db.init_db()
+
+    # --- Subjects (the last one is retired, to show that case) ---
+    subject_names = [
+        "Algebra", "Geometry", "Calculus", "SAT Math", "SAT Reading and Writing", "ACT Prep",
+        "Essay Writing", "Spanish", "Chemistry", "Physics", "Biology", "Computer Science",
+    ]
+    subjects = {name: db.execute("INSERT INTO subjects (name) VALUES (?)", (name,)) for name in subject_names}
+    retired = db.execute("INSERT INTO subjects (name) VALUES (?)", ("Latin",))
+    db.execute("UPDATE subjects SET status = 'retired' WHERE id = ?", (retired,))
+
+    # --- One admin ---
+    add_user(password_hash, "admin", "Dana", "Admin", "admin@example.edu")
+
+    # --- Tutors ---
+    # Each entry: first, last, display name, headline, bio, subjects, offers online, offers in person.
+    tutors_data = [
+        ("Avery", "Lin", "Avery L", "Math concentrator, 4 years of SAT and calculus tutoring",
+         "I help students build real confidence in math by working through problems step by step.\n\n"
+         "Most of my students are preparing for the SAT or taking AP Calculus.",
+         ["Algebra", "Calculus", "SAT Math"], 1, 1),
+        ("Jordan", "Okafor", None, "English and history double concentrator, essay coach",
+         "I work on essays from first brainstorm to final draft, with a focus on clear arguments.",
+         ["Essay Writing", "SAT Reading and Writing"], 1, 0),
+        ("Priya", "Shah", "Priya S", "Chemistry and biology tutor, pre-med",
+         "Science clicks once the core ideas do. I use diagrams and practice problems to get there.",
+         ["Chemistry", "Biology"], 1, 1),
+        ("Mateo", "Ruiz", None, "Native Spanish speaker, conversation and grammar",
+         "Lessons are mostly conversation, with grammar folded in where it helps.",
+         ["Spanish"], 1, 0),
+        ("Sam", "Patel", "Sam P", "Physics and computer science, competitive programmer",
+         "I teach physics with lots of real examples and coding from the basics up.",
+         ["Physics", "Computer Science", "Algebra"], 1, 1),
+        ("Riley", "Chen", None, "ACT and SAT strategy across every section",
+         "Test prep is half content and half strategy. Sessions cover both.",
+         ["ACT Prep", "SAT Math", "SAT Reading and Writing"], 1, 0),
+    ]
+    tutors = {}
+    for first, last, display, headline, bio, subject_list, online, in_person in tutors_data:
+        tutor_id = add_user(password_hash, "tutor", first, last, f"{first.lower()}.{last.lower()}@example.edu")
+        approved_at = (datetime.now(timezone.utc) - timedelta(days=60)).strftime(UTC_FORMAT)
+        db.execute(
+            """INSERT INTO tutor_profiles
+               (user_id, display_name, headline, bio, offers_online, offers_in_person, approval_status, approved_at, searchable)
+               VALUES (?, ?, ?, ?, ?, ?, 'approved', ?, 1)""",
+            (tutor_id, display, headline, bio, online, in_person, approved_at),
+        )
+        for name in subject_list:
+            db.execute("INSERT INTO tutor_subjects (tutor_id, subject_id) VALUES (?, ?)", (tutor_id, subjects[name]))
+        tutors[first] = tutor_id
+
+    # One tutor still waiting for approval, so the admin "Requests" view has something in it.
+    pending_id = add_user(password_hash, "tutor", "Morgan", "Hayes", "morgan.hayes@example.edu")
+    db.execute(
+        "INSERT INTO tutor_profiles (user_id, headline, bio) VALUES (?, ?, ?)",
+        (pending_id, "Biology tutor (application pending)", "New applicant."),
+    )
+
+    # --- Students ---
+    student_names = [
+        ("Ella", "Brooks"), ("Noah", "Kim"), ("Zoe", "Martinez"), ("Liam", "O'Neil"),
+        ("Maya", "Johnson"), ("Ethan", "Wright"), ("Ava", "Nguyen"), ("Lucas", "Garcia"),
+    ]
+    students = {}
+    for i, (first, last) in enumerate(student_names, start=1):
+        students[first] = add_user(
+            password_hash, "student", first, last, f"{first.lower()}.{last.lower().replace(chr(39), '')}@example.edu", f"S{1000 + i}"
+        )
+
+    # --- Packages (prices in cents, lengths in minutes) ---
+    packages_data = [
+        ("Free Consultation", "A short intro call to find the right tutor.", 15, 0, ["Avery", "Jordan", "Priya", "Mateo", "Sam", "Riley"]),
+        ("SAT Private Tutoring (10 hours)", "One-on-one SAT prep.", 600, 90000, ["Avery", "Riley", "Jordan"]),
+        ("Math Tutoring (5 hours)", "Algebra through calculus.", 300, 42500, ["Avery", "Sam"]),
+        ("Writing Tutoring (5 hours)", "Essays and school writing.", 300, 42500, ["Jordan"]),
+        ("Science Tutoring (5 hours)", "Chemistry, biology, and physics.", 300, 42500, ["Priya", "Sam"]),
+        ("Language Tutoring (5 hours)", "Spanish conversation and grammar.", 300, 40000, ["Mateo"]),
+    ]
+    packages = {}
+    for n, (name, description, minutes, price, tutor_names) in enumerate(packages_data, start=1):
+        package_id = db.execute(
+            "INSERT INTO packages (name, description, minutes_included, price_cents, external_product_id) VALUES (?, ?, ?, ?, ?)",
+            (name, description, minutes, price, f"DEMO-PRODUCT-{n}"),
+        )
+        for tutor_name in tutor_names:
+            db.execute("INSERT INTO package_tutors (package_id, tutor_id) VALUES (?, ?)", (package_id, tutors[tutor_name]))
+        packages[name] = (package_id, minutes)
+
+    # A retired package, to show that case (nobody can buy it any more).
+    old_id = db.execute(
+        "INSERT INTO packages (name, minutes_included, price_cents) VALUES (?, ?, ?)", ("Summer Bootcamp 2025", 1200, 150000)
+    )
+    db.execute("UPDATE packages SET status = 'retired' WHERE id = ?", (old_id,))
+
+    # --- Purchases: which student bought which package ---
+    purchases_plan = [
+        ("Ella", "SAT Private Tutoring (10 hours)"), ("Ella", "Free Consultation"),
+        ("Noah", "Math Tutoring (5 hours)"), ("Zoe", "Writing Tutoring (5 hours)"),
+        ("Liam", "Science Tutoring (5 hours)"), ("Maya", "Language Tutoring (5 hours)"),
+        ("Ethan", "SAT Private Tutoring (10 hours)"), ("Ava", "Math Tutoring (5 hours)"),
+        ("Lucas", "Free Consultation"),
+    ]
+    purchases = {}
+    for n, (student, package_name) in enumerate(purchases_plan, start=1):
+        package_id, minutes = packages[package_name]
+        purchased_at = (datetime.now(timezone.utc) - timedelta(days=30)).strftime(UTC_FORMAT)
+        purchases[(student, package_name)] = db.execute(
+            """INSERT INTO purchases (student_id, package_id, minutes_purchased, external_order_id, purchased_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (students[student], package_id, minutes, f"DEMO-ORDER-{1000 + n}", purchased_at),
+        )
+
+    # An admin adjustment: one student got an extra hour as a goodwill credit.
+    db.execute("UPDATE purchases SET minutes_adjusted = 60 WHERE id = ?", (purchases[("Noah", "Math Tutoring (5 hours)")],))
+
+    # --- Availability: each approved tutor is open 4 PM to 8 PM Boston time for the next 7 days ---
+    for tutor_id in tutors.values():
+        for day_offset in range(1, 8):
+            day = today + timedelta(days=day_offset)
+            for hour in range(16, 20):
+                start = boston_to_utc(day, hour)
+                end = boston_to_utc(day, hour + 1)
+                db.execute(
+                    "INSERT INTO availability_slots (tutor_id, start_at, end_at) VALUES (?, ?, ?)", (tutor_id, start, end)
+                )
+
+    # --- Sessions ---
+    def book(tutor, student, package_name, day, hour, minutes=60, kind="online", status="upcoming", location=None):
+        """Book a session. The database itself checks hours, double booking, and tutor assignment,
+        and marks the tutor's matching availability slots as booked."""
+        start = boston_to_utc(day, hour)
+        end = (datetime.strptime(start, UTC_FORMAT) + timedelta(minutes=minutes)).strftime(UTC_FORMAT)
+        link = f"https://zoom.example/j/{100000 + hour * 100 + day.day}" if kind == "online" else None
+        return db.execute(
+            """INSERT INTO sessions (tutor_id, student_id, purchase_id, start_at, minutes, end_at, type, location, meeting_link, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (tutors[tutor], students[student], purchases[(student, package_name)], start, minutes, end, kind, location, link, status),
+        )
+
+    # Past sessions (already happened).
+    done1 = book("Avery", "Ella", "SAT Private Tutoring (10 hours)", today - timedelta(days=7), 17, status="completed")
+    done2 = book("Avery", "Ella", "SAT Private Tutoring (10 hours)", today - timedelta(days=3), 17, status="completed")
+    done3 = book("Sam", "Noah", "Math Tutoring (5 hours)", today - timedelta(days=4), 18, kind="in_person",
+                 status="completed", location="Lamont Library, Room 210")
+    book("Jordan", "Zoe", "Writing Tutoring (5 hours)", today - timedelta(days=2), 16, status="missed")
+    book("Avery", "Lucas", "Free Consultation", today - timedelta(days=1), 16, minutes=15, status="completed")
+
+    # Upcoming sessions.
+    book("Avery", "Ella", "SAT Private Tutoring (10 hours)", today + timedelta(days=1), 17)
+    book("Priya", "Liam", "Science Tutoring (5 hours)", today + timedelta(days=2), 16, kind="in_person",
+         location="Science Center, Room 101")
+    book("Mateo", "Maya", "Language Tutoring (5 hours)", today + timedelta(days=2), 18)
+    book("Riley", "Ethan", "SAT Private Tutoring (10 hours)", today + timedelta(days=3), 19, minutes=120)
+    cancelled = book("Sam", "Ava", "Math Tutoring (5 hours)", today + timedelta(days=4), 17)
+
+    # One session the student cancelled: the minutes go back to the purchase and the slot reopens, automatically.
+    cancel_time = datetime.now(timezone.utc).strftime(UTC_FORMAT)
+    db.execute(
+        "UPDATE sessions SET status = 'cancelled', cancelled_by = 'student', cancelled_at = ? WHERE id = ?",
+        (cancel_time, cancelled),
+    )
+
+    # --- Reviews on completed sessions, in both directions ---
+    reviews = [
+        (done1, "student_to_tutor", 5, "Really clear explanations. My practice score went up 60 points."),
+        (done1, "tutor_to_student", 5, "Came prepared with questions."),
+        (done2, "student_to_tutor", 4, "Helpful session, a bit fast at the end."),
+        (done3, "student_to_tutor", 5, "Finally understand projectile motion."),
+    ]
+    for session_id, direction, rating, comment in reviews:
+        db.execute(
+            "INSERT INTO reviews (session_id, direction, rating, comment) VALUES (?, ?, ?, ?)",
+            (session_id, direction, rating, comment),
+        )
+
+    # --- Summary, printed so it is clear the seed worked ---
+    for table in ["users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
+                  "packages", "package_tutors", "purchases", "sessions", "reviews"]:
+        count = db.query(f"SELECT count(*) AS n FROM {table}", one=True)["n"]  # table names come from the list above, never from user input
+        print(f"{table:20} {count}")
+
+
+# Run main() only when this file is run directly (not when a test imports it).
+if __name__ == "__main__":
+    # app_context() gives db.py access to the app's settings, like the database path.
+    with app.app_context():
+        main()

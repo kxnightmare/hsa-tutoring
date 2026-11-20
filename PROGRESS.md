@@ -100,22 +100,32 @@ Each entry: what I did, current state, what is next, decisions, and my to-dos.
 
 ---
 
-## 2026-11-20 (Session 2, milestone 1 in progress)
+## 2026-11-20 (Session 2, milestone 1 done)
 
 **What I did**
 - Studied the layout of the current HSA admin CRM (pages and columns only, no records opened, no data copied). Notes in CRM_LAYOUT.md.
-- Revised the schema plan so the data can connect to a CRM later: never delete rows (use a status column), created_at/updated_at on every table, all times stored in UTC and shown in Boston time.
-- Packages question answered by the CRM: packages are tied to a subject/product, and hours are tracked per purchase (new `purchases` and `package_tutors` tables).
-- Built `users` and `tutor_profiles` in schema.sql, hardened with CHECK constraints and triggers after stress testing (bad names/emails, plain-text passwords, impossible dates, CSV formula injection, unsafe photo links, deletes).
-- Built db.py: one place to open the database, foreign keys always on, `query()`/`execute()` helpers that require `?` parameters, and a `flask init-db` command.
-- Wrote tests in tests/ (schema rules, SQL injection, prompt injection stored as data, db.py behavior) and a local pre-commit hook that runs them before every commit.
+- Designed the data so it can connect to a CRM later: rows are never deleted (status columns instead), every table has created_at/updated_at, all times are stored in UTC and shown in Boston time.
+- Packages question answered by the CRM: hours belong to a purchase, not to the student. A student can have several purchases, each with its own balance.
+- All time balances are stored as whole minutes (not decimal hours like 0.67) and prices as whole cents, to avoid rounding errors.
+- Built all 10 tables in schema.sql: users, tutor_profiles, subjects, tutor_subjects, availability_slots, packages, package_tutors, purchases, sessions, reviews.
+- The database itself enforces the booking rules: no double booking for a tutor or a student, minutes come out of the purchase when a session is booked and go back when it is cancelled, a balance can never go negative, only approved tutors assigned to the package can be booked, and availability slots switch between open and booked automatically.
+- Built db.py (one place to open the database, foreign keys always on, query()/execute() helpers that require `?` parameters, `flask init-db` command).
+- Built seed.py: rebuilds the database with fake dummy data (all emails use example.edu).
+- Tests in tests/ cover every table rule, SQL injection, prompt and script injection stored as plain data, CSV formula injection, impossible dates, daylight saving time, db.py, the seed script, and repo safety. A local pre-commit hook runs them before every commit.
+
+**Bugs the tests caught along the way**
+- `flask init-db` crashed because the command ran without the app context.
+- A null character inside a GLOB pattern silently switched off the line-break rule for session locations.
+- Availability slots did not follow bookings (a cancelled session kept its slot booked, a 2-hour session only blocked one hour). Fixed with triggers.
 
 **Current state**
-- All tests pass except one known gap: SQLite ignores capital letters only for A to Z, so `JOSÉ@` and `josé@` count as different emails. Fix in Python (lowercase every email) at milestone 4.
+- Milestone 1 is complete. `venv/bin/python seed.py` builds a full dummy database.
+- One known gap: SQLite ignores capital letters only for A to Z, so `JOSÉ@` and `josé@` count as different emails. Fix in Python (lowercase every email) at milestone 4.
 
 **Next**
-- Remaining milestone 1 tables: subjects, tutor_subjects, availability_slots, packages, package_tutors, purchases, sessions, reviews.
-- Seed script with dummy data.
+- Study the whole schema, db.py, seed.py, and tests until I can explain every rule.
+- Next session: practice with small exercises and trivia on what was built.
+- Then milestone 2: tutor directory and search.
 
 **Rules I follow**
 - Every new feature gets new tests, and new edge-case tests get added before each commit.
