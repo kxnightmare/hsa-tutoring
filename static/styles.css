@@ -35,3 +35,133 @@ body {
     font-size: 0.85rem;
     padding: 2rem 1rem;
 }
+
+/* Plain links in the nav bar (like "Find a tutor"): white text, spaced away from the brand name. */
+.nav .nav-link {
+    color: white;
+    margin-left: 1.5rem;
+    text-decoration: none;
+}
+
+/* Underline nav links on hover so it is clear they are clickable. */
+.nav .nav-link:hover {
+    text-decoration: underline;
+}
+
+/* Gray helper text, like the "6 tutors available" count. */
+.muted {
+    color: #666;
+}
+
+/* The directory grid: as many 260px-wide columns as fit, stretching to fill the row.
+   On a phone this naturally becomes a single column. */
+.tutor-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 1rem;
+}
+
+/* One tutor card: white box with a light border and rounded corners, photo beside the text. */
+.tutor-card {
+    display: flex;
+    gap: 1rem;
+    background: white;
+    border: 1px solid #e2e2e2;
+    border-radius: 8px;
+    padding: 1rem;
+}
+
+/* The round profile photo. flex-shrink: 0 stops it from getting squished by long text. */
+.avatar {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex-shrink: 0;
+}
+
+/* The fallback circle with the tutor's first initial, used when there is no photo. */
+.avatar-placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #a51c30;
+    color: white;
+    font-size: 1.5rem;
+    font-weight: bold;
+}
+
+/* The tutor's name on the card: a bit smaller than a normal h2 and no extra space above. */
+.tutor-info h2 {
+    font-size: 1.1rem;
+    margin: 0 0 0.25rem;
+}
+
+/* Tighten the spacing between the lines of text on a card. */
+.tutor-info p {
+    margin: 0.25rem 0;
+}
+
+/* The subject list: smaller text in dark gray. */
+.subjects {
+    font-size: 0.9rem;
+    color: #444;
+}
+
+/* "Online" and "In person" labels: small rounded pills. */
+.tag {
+    display: inline-block;
+    font-size: 0.75rem;
+    background: #f1e4e6;
+    color: #a51c30;
+    border-radius: 999px;
+    padding: 0.15rem 0.6rem;
+    margin-right: 0.25rem;
+}
+
+/* The filter bar above the cards: items in a row that wrap onto a new line on small screens. */
+.filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    background: white;
+    border: 1px solid #e2e2e2;
+    border-radius: 8px;
+    padding: 0.75rem 1rem;
+    margin-bottom: 1rem;
+}
+
+/* Dropdowns and the button share the same size so the bar lines up neatly. */
+.filters input,
+.filters select,
+.filters button {
+    font: inherit;
+    padding: 0.35rem 0.5rem;
+}
+
+/* The "Apply filters" button in HSA crimson. */
+.filters button {
+    background: #a51c30;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+/* The "Clear filters" link in crimson to match. */
+.filters a {
+    color: #a51c30;
+}
+
+/* Star rating line on a card: small, in a warm gold so it stands out from the gray text. */
+.rating {
+    font-size: 0.85rem;
+    color: #8a6d00;
+}
+
+/* "Next opening" line on a card: small gray text. */
+.next-open {
+    font-size: 0.85rem;
+    color: #555;
+}

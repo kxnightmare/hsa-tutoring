@@ -1,0 +1,141 @@
+{#
+  tutors.html is the public tutor directory.
+  app.py passes in "tutors": one row per approved, searchable, active tutor, holding ONLY public columns.
+  This template never receives emails, student numbers, last names, or password hashes, so it cannot leak them.
+  Notes in this file use Jinja comments, which the server strips out, so visitors never see them.
+
+  Safety note: Jinja "autoescapes" every {{ value }}. If a tutor typed <script> into their headline,
+  it would show up as harmless text on the page instead of running as code in a visitor's browser.
+#}
+{% extends "layout.html" %}
+
+{# The browser tab title for this page. #}
+{% block title %}Find a tutor | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Find a tutor</h1>
+
+    {#
+      The filter form. method="get" puts the choices into the URL, like /tutors?subject=3&format=online,
+      so a filtered search can be bookmarked or shared. No personal data goes in this form, so GET is safe.
+      action points back at this same page, which reads the choices from the URL.
+    #}
+    <form class="filters" method="get" action="{{ url_for('tutors') }}">
+        {#
+          Keyword search box. name="q" puts the text in the URL as ?q=....
+          value keeps the search showing after reload; Jinja autoescapes it, so a typed <script> stays text.
+          maxlength stops the browser from sending more than the server accepts (the server also cuts it off,
+          because anyone can edit the URL directly).
+        #}
+        <label for="q">Search</label>
+        <input id="q" name="q" type="search" value="{{ keyword }}" maxlength="{{ max_search_length }}"
+               placeholder="Name, subject, or keyword">
+
+        {# Subject dropdown. "label for" ties the label to the dropdown, which helps screen readers. #}
+        <label for="subject">Subject</label>
+        <select id="subject" name="subject">
+            {# An empty value means "no subject filter". #}
+            <option value="">All subjects</option>
+            {% for subject in subject_choices %}
+                {# "selected" keeps the visitor's choice showing after the page reloads. #}
+                <option value="{{ subject.id }}" {% if subject.id == subject_id %}selected{% endif %}>{{ subject.name }}</option>
+            {% endfor %}
+        </select>
+
+        {# Format dropdown. The values must match the keys of FORMAT_FILTERS in app.py. #}
+        <label for="format">Format</label>
+        <select id="format" name="format">
+            <option value="">Any format</option>
+            <option value="online" {% if format_choice == "online" %}selected{% endif %}>Online</option>
+            <option value="in_person" {% if format_choice == "in_person" %}selected{% endif %}>In person</option>
+        </select>
+
+        {#
+          Sort dropdown. sort_options comes from SORT_OPTIONS in app.py.
+          .items() gives (key, (label, sql)) pairs; only the key and label are used here, never the SQL.
+        #}
+        <label for="sort">Sort by</label>
+        <select id="sort" name="sort">
+            {% for key, option in sort_options.items() %}
+                <option value="{{ key }}" {% if key == sort_choice %}selected{% endif %}>{{ option[0] }}</option>
+            {% endfor %}
+        </select>
+
+        <button type="submit">Apply filters</button>
+
+        {# Only show "Clear" when a filter is active. It links to the plain page with no ?filters. #}
+        {% if subject_id or format_choice or keyword %}
+            <a href="{{ url_for('tutors') }}">Clear filters</a>
+        {% endif %}
+    </form>
+
+    {# tutors|length counts the rows that matched. #}
+    <p class="muted">{{ tutors|length }} tutor{{ "" if tutors|length == 1 else "s" }} found</p>
+
+    {# The grid of cards. Each tutor row becomes one <article> card. #}
+    <div class="tutor-grid">
+        {% for tutor in tutors %}
+            {#
+              Public name: use the tutor's chosen display_name if they set one.
+              Otherwise build "First L" (matching the style of display names) from first_name and last_initial.
+              "set" stores the result in a variable so it can be used twice below.
+            #}
+            {% set name = tutor.display_name or (tutor.first_name ~ " " ~ tutor.last_initial) %}
+
+            <article class="tutor-card">
+                {#
+                  Photo: show it if the tutor uploaded one. Otherwise show a circle with their first initial.
+                  alt text describes the image for screen readers.
+                #}
+                {% if tutor.photo_url %}
+                    <img class="avatar" src="{{ tutor.photo_url }}" alt="Photo of {{ name }}">
+                {% else %}
+                    <div class="avatar avatar-placeholder" aria-hidden="true">{{ tutor.first_name[0] }}</div>
+                {% endif %}
+
+                {# The card's text: name, headline, subjects, and format labels. #}
+                <div class="tutor-info">
+                    <h2>{{ name }}</h2>
+
+                    {# Some tutors may not have written a headline yet, so only show it if there is one. #}
+                    {% if tutor.headline %}
+                        <p class="headline">{{ tutor.headline }}</p>
+                    {% endif %}
+
+                    {# subjects is one piece of text from GROUP_CONCAT, or None if the tutor has no active subjects. #}
+                    <p class="subjects">{{ tutor.subjects or "Subjects coming soon" }}</p>
+
+                    {#
+                      Rating: average_rating is NULL when there are no reviews yet.
+                      "review" vs "reviews" depends on the count. &#9733; is the HTML code for a star.
+                    #}
+                    <p class="rating">
+                        {% if tutor.review_count %}
+                            &#9733; {{ tutor.average_rating }} ({{ tutor.review_count }} review{{ "" if tutor.review_count == 1 else "s" }})
+                        {% else %}
+                            No reviews yet
+                        {% endif %}
+                    </p>
+
+                    {# Next opening, converted from stored UTC to Boston time by the boston_time filter in app.py. #}
+                    <p class="next-open">
+                        {% if tutor.next_open_at %}
+                            Next opening: {{ tutor.next_open_at|boston_time }}
+                        {% else %}
+                            No open times right now
+                        {% endif %}
+                    </p>
+
+                    {# offers_online and offers_in_person are 1 (yes) or 0 (no) in the database. #}
+                    <p class="formats">
+                        {% if tutor.offers_online %}<span class="tag">Online</span>{% endif %}
+                        {% if tutor.offers_in_person %}<span class="tag">In person</span>{% endif %}
+                    </p>
+                </div>
+            </article>
+        {% else %}
+            {# "for ... else" in Jinja: this part runs only when the list is empty. #}
+            <p>No tutors match these filters. Try a different subject or format.</p>
+        {% endfor %}
+    </div>
+{% endblock %}

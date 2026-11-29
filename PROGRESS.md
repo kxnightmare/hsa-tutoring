@@ -130,3 +130,38 @@ Each entry: what I did, current state, what is next, decisions, and my to-dos.
 **Rules I follow**
 - Every new feature gets new tests, and new edge-case tests get added before each commit.
 - Always use `?` placeholders in SQL. Never paste user input into a query.
+
+---
+
+## 2026-11-28 (Session 4, milestone 2 done)
+
+**What I did**
+- Worked on a branch for the first time (`milestone-2`), so `main` stays safe until the milestone works.
+- Wrote the directory query myself in sqlite3, step by step: JOIN users to tutor_profiles, pick only public columns, filter with WHERE, then GROUP BY + GROUP_CONCAT to fit each tutor's subjects into one row.
+- Built `/tutors`: one card per tutor with name (display name or first name + last initial), headline, subjects, rating, next opening in Boston time, and Online / In person tags.
+- Filters: subject dropdown and format dropdown. Keyword search over first name, display name, headline, bio, and subject names.
+- Sorting: Recommended, Soonest available, Name (A to Z).
+- Added tests/test_directory.py (47 tests). Full suite: 179 passing, 1 expected failure.
+
+**Concepts I learned**
+- JOIN, LEFT JOIN (keeps tutors with no subjects), GROUP BY, GROUP_CONCAT, aggregates (COUNT, AVG, MIN), subqueries, EXISTS.
+- SQL is written SELECT-first but runs FROM/JOIN, WHERE, GROUP BY, SELECT, ORDER BY.
+- Status checks for a LEFT JOIN go inside ON, not WHERE, or the tutor disappears.
+- Query strings (`?subject=3`) and `request.args`. Never trust URL values: check every one against a fixed list.
+- `?` placeholders cannot be used for ORDER BY or column names, so visitors pick a key from a dictionary and the SQL always comes from my code.
+- In LIKE, `%` and `_` are wildcards even inside a `?` value, so they need escaping.
+- Jinja comments `{# #}` are stripped on the server. HTML comments `<!-- -->` are sent to every visitor, and Jinja still runs code inside them.
+
+**Decisions**
+- Privacy: the query never selects emails, student numbers, full last names, or password hashes. Last names are not searchable, so a guess cannot confirm someone's last name.
+- "Recommended" = tutors with 3+ visible student reviews first, by average rating. Everyone else after, most reviews first. Ties by name.
+- Format is one dropdown (Any / Online / In person) instead of two checkboxes, because two checked boxes are ambiguous.
+- A tutor shows publicly only if approved AND searchable AND the account is active.
+
+**Bugs found along the way**
+- The directory ignored `searchable` (the CRM's "Hide from search" switch), so a hidden tutor would still show. Seed data hid it because every approved tutor is searchable. Fixed and tested (removing the fix makes 28 tests fail).
+- Template notes were HTML comments, readable through View Page Source, and one had `{{ value }}` inside that Jinja rendered as blank. Switched every template to Jinja comments and added a test that no `<!--` reaches the page.
+
+**Next**
+- Merge `milestone-2` into `main` and push.
+- Milestone 3: tutor profile page (`/tutors/<id>`), and make each card link to it.

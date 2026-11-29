@@ -4,11 +4,18 @@
 # os reads environment variables (settings that live outside the code, like the secret key).
 import os
 
+# datetime and timezone read the UTC times stored in the database.
+from datetime import datetime, timezone
+
+# ZoneInfo knows Boston's time zone rules, including daylight saving time (built into Python).
+from zoneinfo import ZoneInfo
+
 # load_dotenv reads the .env file and puts its values into environment variables.
 from dotenv import load_dotenv
 
 # Flask is the web framework. render_template turns a Jinja HTML template into a finished page.
-from flask import Flask, render_template
+# request holds everything about the current visit, including the ?key=value part of the URL (request.args).
+from flask import Flask, render_template, request
 
 # db is the project's own file, db.py: the one place the website opens the database.
 import db
@@ -45,3 +52,315 @@ db.init_app(app)
 def index():
     # Build templates/index.html (wrapped in layout.html) and send it back to the browser.
     return render_template("index.html")
+
+
+# The public tutor directory. Anyone can view it, logged in or not, so it must only ever
+# contain information that is safe for the whole internet to see.
+#
+# SECURITY RULE for this query: list every column by name. Never use SELECT *.
+# The current HSA site's search page sends the browser whole user records (emails, phone numbers,
+# password hashes) and only hides them on screen. Here, private columns are never selected,
+# so they never leave the database, never reach the template, and never reach the browser.
+#
+# The query is split into two fixed pieces so filters can be added between them:
+#   DIRECTORY_SELECT    the columns and joins (always the same)
+#   (WHERE conditions)  built in tutors() from a fixed list of allowed SQL snippets
+#   DIRECTORY_GROUP     the grouping (always the same)
+#   (ORDER BY)          one fixed choice from SORT_OPTIONS
+#
+# How the full query works, in the order SQLite runs it:
+#   1. FROM / JOIN: glue each tutor profile to its user account (users.id = tutor_profiles.user_id).
+#   2. LEFT JOIN tutor_subjects and subjects: attach the tutor's subjects. LEFT JOIN keeps a tutor
+#      even if they have no subjects yet (they get an empty subjects value instead of vanishing).
+#      The status checks sit inside ON, not WHERE, so a removed link or a retired subject is simply
+#      not attached, instead of knocking the whole tutor off the page.
+#   3. WHERE: keep only approved, searchable tutors whose accounts are active, plus any filters chosen.
+#   4. GROUP BY users.id: squash the one-row-per-subject results into one row per tutor.
+#   5. SELECT: keep only the public columns. GROUP_CONCAT glues each tutor's subject names
+#      into one piece of text, like "Algebra, Calculus, SAT Math".
+#      substr(last_name, 1, 1) sends only the last initial, never the full last name.
+#   6. ORDER BY: sort by the visitor's choice from SORT_OPTIONS.
+DIRECTORY_SELECT = """
+    SELECT
+        users.id,
+        users.first_name,
+        substr(users.last_name, 1, 1) AS last_initial,
+        tutor_profiles.display_name,
+        tutor_profiles.headline,
+        tutor_profiles.photo_url,
+        tutor_profiles.offers_online,
+        tutor_profiles.offers_in_person,
+        GROUP_CONCAT(subjects.name, ', ') AS subjects,
+
+        -- The three values below come from subqueries: small queries that run once per tutor.
+        -- They are NOT joins, on purpose. Joining reviews as well as subjects would multiply the rows
+        -- (3 subjects x 2 reviews = 6 rows for one tutor), and GROUP_CONCAT would repeat every subject.
+
+        -- How many visible reviews students have left for this tutor.
+        -- Reviews point at a session, and the session says which tutor taught it.
+        -- Only student_to_tutor reviews count (tutor_to_student reviews are about the student).
+        (
+            SELECT COUNT(*)
+            FROM reviews
+            JOIN sessions ON sessions.id = reviews.session_id
+            WHERE sessions.tutor_id = users.id
+                AND reviews.direction = 'student_to_tutor'
+                AND reviews.status = 'visible'
+        ) AS review_count,
+
+        -- The average star rating of those same reviews, rounded to one decimal (like 4.5).
+        -- AVG of zero rows is NULL, so a tutor with no reviews gets NULL instead of 0 stars.
+        (
+            SELECT ROUND(AVG(reviews.rating), 1)
+            FROM reviews
+            JOIN sessions ON sessions.id = reviews.session_id
+            WHERE sessions.tutor_id = users.id
+                AND reviews.direction = 'student_to_tutor'
+                AND reviews.status = 'visible'
+        ) AS average_rating,
+
+        -- The start time of the tutor's earliest OPEN slot that has not started yet (UTC), or NULL if none.
+        -- Times are stored as text like 2026-11-29T21:00:00Z. Text in this exact format sorts in time order,
+        -- so MIN() finds the earliest and > compares against the current time correctly.
+        (
+            SELECT MIN(availability_slots.start_at)
+            FROM availability_slots
+            WHERE availability_slots.tutor_id = users.id
+                AND availability_slots.status = 'open'
+                AND availability_slots.start_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        ) AS next_open_at
+    FROM tutor_profiles
+    JOIN users
+        ON users.id = tutor_profiles.user_id
+    LEFT JOIN tutor_subjects
+        ON tutor_subjects.tutor_id = tutor_profiles.user_id
+        AND tutor_subjects.status = 'active'
+    LEFT JOIN subjects
+        ON subjects.id = tutor_subjects.subject_id
+        AND subjects.status = 'active'
+"""
+
+DIRECTORY_GROUP = """
+    GROUP BY users.id
+"""
+
+# A tutor needs at least this many reviews before their average rating can rank them at the top.
+# Without this, one lucky 5-star review would beat a tutor with twenty 4.8-star reviews.
+MIN_REVIEWS_TO_RANK = 3
+
+# The allowed sort orders. Like FORMAT_FILTERS, the visitor only picks a KEY ("soonest"); the SQL
+# always comes from this dictionary. ORDER BY cannot use ? placeholders, so a fixed list like this
+# is the safe way to let visitors choose.
+#
+# Each entry is (label shown in the dropdown, ORDER BY text).
+# The ORDER BY text can use the column names given with AS in DIRECTORY_SELECT (review_count, etc.).
+# In SQLite, NULL counts as smaller than any value, so with DESC it lands at the bottom.
+SORT_OPTIONS = {
+    # Recommended:
+    #   1. Tutors with enough reviews come first ((review_count >= 3) is 1 for yes, 0 for no; DESC puts 1 first).
+    #   2. Among those, the highest average rating first. (The CASE gives NULL to everyone else,
+    #      so this step only reorders the tutors who qualify.)
+    #   3. Everyone else: most reviews first, then highest rating, so a longer track record wins.
+    #   4. Ties are broken by name, so the order is always the same on every reload.
+    "recommended": (
+        "Recommended",
+        f"""
+        review_count >= {MIN_REVIEWS_TO_RANK} DESC,
+        CASE WHEN review_count >= {MIN_REVIEWS_TO_RANK} THEN average_rating END DESC,
+        review_count DESC,
+        average_rating DESC,
+        users.first_name COLLATE NOCASE
+        """,
+    ),
+    # Soonest available: earliest open slot first. "next_open_at IS NULL" is 0 for tutors WITH an
+    # opening and 1 for tutors without one, so tutors with no openings sink to the bottom.
+    "soonest": (
+        "Soonest available",
+        "next_open_at IS NULL, next_open_at, users.first_name COLLATE NOCASE",
+    ),
+    # Name A to Z, by the name shown on the card (display name if set, otherwise first name).
+    # COALESCE returns the first value that is not NULL. COLLATE NOCASE ignores capital letters.
+    "name": (
+        "Name (A to Z)",
+        "COALESCE(tutor_profiles.display_name, users.first_name) COLLATE NOCASE, users.id",
+    ),
+}
+
+# The sort used when the visitor has not picked one (or picked something that does not exist).
+DEFAULT_SORT = "recommended"
+
+# Boston's time zone. All times are stored in UTC and only converted here, for display.
+BOSTON = ZoneInfo("America/New_York")
+
+
+# A Jinja "filter" is a function templates can use with a pipe, like {{ tutor.next_open_at|boston_time }}.
+@app.template_filter("boston_time")
+def boston_time(utc_text):
+    """Turn a stored UTC time like '2026-11-29T21:00:00Z' into 'Sat, Nov 29, 4:00 PM' in Boston time."""
+    # Read the text into a datetime and mark it as UTC (the Z at the end means UTC).
+    utc_time = datetime.strptime(utc_text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+    # Convert to Boston time. ZoneInfo handles daylight saving time automatically.
+    local = utc_time.astimezone(BOSTON)
+
+    # %I gives the hour with a leading zero ("04"); lstrip("0") turns it into "4".
+    # (This avoids %-I, which works on a Mac but not on Windows.)
+    hour = local.strftime("%I").lstrip("0")
+    return local.strftime(f"%a, %b {local.day}, {hour}:%M %p")
+
+# Subject filter. EXISTS (...) is true when the inner query finds at least one row.
+# Here it asks: "does this tutor have an active link to the chosen subject, and is that subject active?"
+# This is used instead of "subjects.id = ?" in WHERE, because that would also hide the tutor's
+# OTHER subjects from GROUP_CONCAT (a calculus search would show Avery as teaching only Calculus).
+# The ? is filled in with the subject id from the URL. The visitor's value is never pasted into the SQL text.
+SUBJECT_FILTER_SQL = """
+    EXISTS (
+        SELECT 1
+        FROM tutor_subjects AS filter_link
+        JOIN subjects AS filter_subject
+            ON filter_subject.id = filter_link.subject_id
+        WHERE filter_link.tutor_id = users.id
+            AND filter_link.subject_id = ?
+            AND filter_link.status = 'active'
+            AND filter_subject.status = 'active'
+    )
+"""
+
+# Format filter. The ONLY allowed format values, each mapped to a fixed piece of SQL written here.
+# A visitor picks a key ("online"); the SQL itself always comes from this dictionary, never from the URL.
+FORMAT_FILTERS = {
+    "online": "tutor_profiles.offers_online = 1",
+    "in_person": "tutor_profiles.offers_in_person = 1",
+}
+
+# Keyword search. Longest search allowed, in characters. Anything longer is cut off,
+# so nobody can send a giant search that makes SQLite scan huge patterns.
+MAX_SEARCH_LENGTH = 100
+
+# Keyword filter: true if the keyword appears anywhere in a PUBLIC field.
+# Every ? gets the same escaped pattern, like "%chem%".
+#
+# Fields searched: first name, display name, headline, bio, and active subject names.
+# Last names are deliberately NOT searched. The page only shows a last initial, and searching the full
+# last name would let anyone confirm it by guessing ("Bennett" returns 1 tutor, so that tutor is a Bennett).
+#
+# LIKE ignores capital letters for A to Z, so "CHEM" matches "Chemistry".
+# ESCAPE '\' means a backslash in the pattern makes the next character literal (see escape_like below).
+# This is a raw string (r"""...""") so Python leaves the backslash alone and SQLite receives it as is.
+KEYWORD_FILTER_SQL = r"""
+    (
+        users.first_name LIKE ? ESCAPE '\'
+        OR tutor_profiles.display_name LIKE ? ESCAPE '\'
+        OR tutor_profiles.headline LIKE ? ESCAPE '\'
+        OR tutor_profiles.bio LIKE ? ESCAPE '\'
+        OR EXISTS (
+            SELECT 1
+            FROM tutor_subjects AS keyword_link
+            JOIN subjects AS keyword_subject
+                ON keyword_subject.id = keyword_link.subject_id
+            WHERE keyword_link.tutor_id = users.id
+                AND keyword_link.status = 'active'
+                AND keyword_subject.status = 'active'
+                AND keyword_subject.name LIKE ? ESCAPE '\'
+        )
+    )
+"""
+
+# How many ? marks KEYWORD_FILTER_SQL has, so the right number of copies of the pattern get passed in.
+KEYWORD_PLACEHOLDERS = KEYWORD_FILTER_SQL.count("?")
+
+
+def escape_like(text):
+    """Make every character in text match literally inside a LIKE pattern.
+
+    In LIKE, % means "any characters" and _ means "any one character". A search for "%" would
+    otherwise match every tutor. Putting a backslash in front turns them back into plain characters.
+    The backslash itself is escaped FIRST, so a backslash typed by the visitor stays a plain backslash
+    instead of escaping whatever comes after it.
+    """
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+# When someone visits /tutors (with or without ?subject=...&format=...), run tutors().
+@app.route("/tutors")
+def tutors():
+    # Active subjects for the dropdown, sorted A to Z. Retired subjects are not offered as a choice.
+    subject_choices = db.query("SELECT id, name FROM subjects WHERE status = 'active' ORDER BY name")
+
+    # --- Read and check the filters from the URL. Never trust these values. ---
+
+    # type=int converts "3" to 3. If the value is missing or not a whole number ("banana", "3.5"),
+    # Flask gives back None instead of crashing.
+    subject_id = request.args.get("subject", type=int)
+
+    # Only keep the subject if it is one of the active subjects in the dropdown.
+    # An unknown or retired id (like 99999 or -1) is ignored, as if no subject was picked.
+    if subject_id not in {row["id"] for row in subject_choices}:
+        subject_id = None
+
+    # format must be exactly one of the keys in FORMAT_FILTERS. Anything else means "any format".
+    format_choice = request.args.get("format", "")
+    if format_choice not in FORMAT_FILTERS:
+        format_choice = ""
+
+    # Keyword: strip spaces from both ends, then cut it down to MAX_SEARCH_LENGTH characters.
+    # An empty keyword means no keyword filter.
+    keyword = request.args.get("q", "").strip()[:MAX_SEARCH_LENGTH]
+
+    # Sort: must be one of the keys in SORT_OPTIONS. Anything else uses the default.
+    sort_choice = request.args.get("sort", DEFAULT_SORT)
+    if sort_choice not in SORT_OPTIONS:
+        sort_choice = DEFAULT_SORT
+
+    # --- Build the WHERE part from fixed SQL snippets. ---
+
+    # These three conditions always apply. A tutor is public only if:
+    #   - their account is active (not inactive or deactivated),
+    #   - an admin approved them (not pending or rejected),
+    #   - and they are searchable (the admin CRM's "Hide from search" switch is off).
+    conditions = [
+        "users.status = 'active'",
+        "tutor_profiles.approval_status = 'approved'",
+        "tutor_profiles.searchable = 1",
+    ]
+    # params holds the visitor's values, in the same order as the ? marks in the conditions.
+    params = []
+
+    if subject_id is not None:
+        conditions.append(SUBJECT_FILTER_SQL)
+        params.append(subject_id)
+
+    if format_choice:
+        # No ? needed here: the SQL comes straight from FORMAT_FILTERS, never from the URL.
+        conditions.append(FORMAT_FILTERS[format_choice])
+
+    if keyword:
+        conditions.append(KEYWORD_FILTER_SQL)
+        # Wrap the escaped keyword in % wildcards: "%chem%" means "contains chem anywhere".
+        # The same pattern fills every ? in KEYWORD_FILTER_SQL, one copy per placeholder.
+        pattern = "%" + escape_like(keyword) + "%"
+        params.extend([pattern] * KEYWORD_PLACEHOLDERS)
+
+    # Glue the pieces together: SELECT ... WHERE cond1 AND cond2 AND ... GROUP BY ... ORDER BY ...
+    # The ORDER BY text comes from SORT_OPTIONS (index [1] is the SQL, [0] is the label).
+    sql = (
+        DIRECTORY_SELECT
+        + " WHERE " + " AND ".join(conditions)
+        + DIRECTORY_GROUP
+        + " ORDER BY " + SORT_OPTIONS[sort_choice][1]
+    )
+    rows = db.query(sql, params)
+
+    # Hand everything to the template. The chosen filters go back too, so the form can show
+    # what is currently selected instead of resetting every time the page loads.
+    return render_template(
+        "tutors.html",
+        tutors=rows,
+        subject_choices=subject_choices,
+        subject_id=subject_id,
+        format_choice=format_choice,
+        keyword=keyword,
+        max_search_length=MAX_SEARCH_LENGTH,
+        sort_options=SORT_OPTIONS,
+        sort_choice=sort_choice,
+    )

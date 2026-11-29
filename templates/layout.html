@@ -1,34 +1,36 @@
-<!--
+{#
   layout.html is the shared frame for every page: the <head>, the nav bar, and the footer.
   Other templates "extend" this one and only fill in the parts that change.
   That way the nav bar is written once instead of copying it into every page.
--->
+#}
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <!-- Use a character set that supports all normal letters and symbols. -->
+    {# Use a character set that supports all normal letters and symbols. #}
     <meta charset="utf-8">
-    <!-- Make the page scale properly on phones. -->
+    {# Make the page scale properly on phones. #}
     <meta name="viewport" content="width=device-width, initial-scale=1">
 
-    <!-- The browser tab title. Pages can replace the "title" block; otherwise it says "HSA Tutoring". -->
+    {# The browser tab title. Pages can replace the "title" block; otherwise it says "HSA Tutoring". #}
     <title>{% block title %}HSA Tutoring{% endblock %}</title>
 
-    <!-- Load the site's stylesheet. url_for builds the correct path to static/styles.css. -->
+    {# Load the site's stylesheet. url_for builds the correct path to static/styles.css. #}
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
 </head>
 <body>
-    <!-- Top navigation bar, shown on every page. Links will grow as features are added. -->
+    {# Top navigation bar, shown on every page. Links will grow as features are added. #}
     <header class="nav">
         <a class="brand" href="{{ url_for('index') }}">HSA Tutoring</a>
+        {# url_for('tutors') builds the link from the function name in app.py, so the URL can change later in one place. #}
+        <a class="nav-link" href="{{ url_for('tutors') }}">Find a tutor</a>
     </header>
 
-    <!-- Each page puts its own content into this "main" block. -->
+    {# Each page puts its own content into this "main" block. #}
     <main class="container">
         {% block main %}{% endblock %}
     </main>
 
-    <!-- Footer shown on every page. -->
+    {# Footer shown on every page. #}
     <footer class="footer">
         Prototype with dummy data. Not the live HSA site.
     </footer>
