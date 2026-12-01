@@ -73,6 +73,29 @@
         </section>
 
         {#
+          Open times: open_days is a list of (day, times) pairs from group_slots_by_day in app.py,
+          already in Boston time and in order. Only open slots are sent, never booked ones.
+          Booking buttons come in milestone 5; for now this only shows when the tutor is free.
+        #}
+        <section>
+            <h2>Open times</h2>
+            <p class="slot-note">Next {{ availability_days }} days, Boston time (ET).</p>
+            {% for day, times in open_days %}
+                <div class="slot-day">
+                    <h3>{{ day }}</h3>
+                    <ul class="slot-list">
+                        {% for time in times %}
+                            <li class="slot">{{ time }}</li>
+                        {% endfor %}
+                    </ul>
+                </div>
+            {% else %}
+                {# Runs only when there are no open times in the window. #}
+                <p>No open times in the next {{ availability_days }} days.</p>
+            {% endfor %}
+        </section>
+
+        {#
           Reviews: newest first, at most max_reviews of them (set in app.py).
           Each review is anonymous on purpose: app.py never sends any student details to this page.
         #}

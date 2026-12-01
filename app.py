@@ -5,7 +5,7 @@
 import os
 
 # datetime and timezone read the UTC times stored in the database.
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # ZoneInfo knows Boston's time zone rules, including daylight saving time (built into Python).
 from zoneinfo import ZoneInfo
@@ -409,6 +409,54 @@ PROFILE_REVIEWS_SQL = """
 MAX_REVIEWS_SHOWN = 20
 
 
+# Open times on a tutor's profile page: only OPEN slots (never booked or removed ones) that start
+# after now and before the end of the window. Booked slots are left out completely, because showing
+# them would reveal when another student has a session.
+# Times are stored as text like 2026-12-01T21:00:00Z, which sorts in time order, so > and < work on it.
+PROFILE_SLOTS_SQL = """
+    SELECT start_at
+    FROM availability_slots
+    WHERE tutor_id = ?
+        AND status = 'open'
+        AND start_at > ?
+        AND start_at < ?
+    ORDER BY start_at
+"""
+
+# How many days ahead the profile page shows open times.
+AVAILABILITY_DAYS = 14
+
+# The exact text format every time is stored in (UTC, ending in Z).
+UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def utc_now():
+    """The current time in UTC. Kept in its own small function so tests can replace it with a fixed time."""
+    return datetime.now(timezone.utc)
+
+
+def group_slots_by_day(rows):
+    """Turn slot rows (each with a UTC start_at) into Boston-time days, in order, like:
+        [("Mon, Dec 1", ["4:00 PM", "5:00 PM"]), ("Tue, Dec 2", ["4:00 PM"])]
+    Grouping happens AFTER converting to Boston time, because 1 AM UTC on Dec 2 is still Dec 1 in Boston."""
+    days = []
+    for row in rows:
+        # Read the stored text, mark it as UTC, and convert it to Boston time.
+        local = datetime.strptime(row["start_at"], UTC_FORMAT).replace(tzinfo=timezone.utc).astimezone(BOSTON)
+
+        # Labels: "Mon, Dec 1" for the day and "4:00 PM" for the time.
+        # lstrip("0") turns "04" into "4" (avoids %-I, which only works on a Mac).
+        day_label = local.strftime(f"%a, %b {local.day}")
+        time_label = local.strftime("%I").lstrip("0") + local.strftime(":%M %p")
+
+        # Rows arrive sorted by time, so a new day always starts a new group at the end of the list.
+        if days and days[-1][0] == day_label:
+            days[-1][1].append(time_label)
+        else:
+            days.append((day_label, [time_label]))
+    return days
+
+
 # The biggest whole number SQLite can store.
 SQLITE_MAX_INTEGER = 2**63 - 1
 
@@ -440,4 +488,17 @@ def tutor_profile(tutor_id):
     # so a hidden tutor's reviews are never even queried.
     reviews = db.query(PROFILE_REVIEWS_SQL, [tutor_id, MAX_REVIEWS_SHOWN])
 
-    return render_template("profile.html", tutor=rows[0], reviews=reviews, max_reviews=MAX_REVIEWS_SHOWN)
+    # Open times from now until AVAILABILITY_DAYS from now. Both ends are worked out in Python
+    # (not with SQLite's 'now'), so tests can freeze the clock and get the same result every run.
+    now = utc_now()
+    window_end = now + timedelta(days=AVAILABILITY_DAYS)
+    slot_rows = db.query(PROFILE_SLOTS_SQL, [tutor_id, now.strftime(UTC_FORMAT), window_end.strftime(UTC_FORMAT)])
+
+    return render_template(
+        "profile.html",
+        tutor=rows[0],
+        reviews=reviews,
+        max_reviews=MAX_REVIEWS_SHOWN,
+        open_days=group_slots_by_day(slot_rows),
+        availability_days=AVAILABILITY_DAYS,
+    )

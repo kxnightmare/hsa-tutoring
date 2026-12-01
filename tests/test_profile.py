@@ -13,6 +13,9 @@
 # re pulls the page heading (<h1>) out of the HTML.
 import re
 
+# datetime builds the fixed "now" used by the open-times tests.
+from datetime import datetime, timezone
+
 # sqlite3 changes rows in the temporary database in the middle of a test.
 import sqlite3
 
@@ -27,7 +30,7 @@ from unittest.mock import patch
 from test_directory import DirectoryTestCase
 
 # app is needed to find the temporary database file. PUBLIC_TUTOR_CONDITIONS is the shared rule list.
-from app import app, boston_month, PUBLIC_TUTOR_CONDITIONS
+from app import app, boston_month, group_slots_by_day, PUBLIC_TUTOR_CONDITIONS
 
 
 class ProfileTestCase(DirectoryTestCase):
@@ -478,6 +481,168 @@ class TestBostonMonth(unittest.TestCase):
         # In summer Boston is UTC-4. 3:59 AM UTC on Aug 1 is 11:59 PM July 31; 4:00 AM is midnight Aug 1.
         self.assertEqual(boston_month("2025-08-01T03:59:59Z"), "July 2025")
         self.assertEqual(boston_month("2025-08-01T04:00:00Z"), "August 2025")
+
+
+class TestOpenTimes(ProfileTestCase):
+    """The Open times section. The clock is frozen at 2030-11-30 12:00 UTC (7:00 AM in Boston),
+    so the 14-day window runs to 2030-12-14 12:00 UTC. Slots from the test world:
+      Ada: 2020-01-01 15:00 open (long past), 2031-01-01 15:00 removed, 2031-01-02 15:00 open (outside window)
+      Ben: 2030-12-01 15:00 open (inside window: Sun, Dec 1 at 10:00 AM Boston time)
+      Noa: none"""
+
+    FROZEN_NOW = datetime(2030, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        super().setUp()
+        self.freeze_clock(self.FROZEN_NOW)
+
+    def freeze_clock(self, moment):
+        """Make app.utc_now() return a fixed moment for the rest of this test."""
+        patcher = patch("app.utc_now", return_value=moment)
+        patcher.start()
+        # addCleanup undoes the patch after the test, even if the test fails.
+        self.addCleanup(patcher.stop)
+
+    def add_slot(self, tutor_id, start_at, status="open"):
+        """Add a one-hour slot. end_at must be exactly one hour after start_at (a schema rule)."""
+        self.run_sql(
+            """INSERT INTO availability_slots (tutor_id, start_at, end_at, status)
+               VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+1 hour'), ?)""",
+            (tutor_id, start_at, start_at, status),
+        )
+
+    def open_times(self, tutor_id):
+        """Return the section as a list of (day, [times]) pairs, in page order."""
+        html = self.profile(tutor_id)
+        start = html.index("<h2>Open times</h2>")
+        section = html[start:html.index("</section>", start)]
+        return [
+            (day, re.findall(r'<li class="slot">(.*?)</li>', body))
+            for day, body in re.findall(r"<h3>(.*?)</h3>(.*?)</ul>", section, re.S)
+        ]
+
+    def test_slot_inside_window_shown_in_boston_time(self):
+        # 15:00 UTC in December is 10:00 AM in Boston (UTC-5).
+        self.assertEqual(self.open_times(2), [("Sun, Dec 1", ["10:00 AM"])])
+
+    def test_slots_outside_window_not_shown(self):
+        # Ada's only open slot is a month away, past the 14-day window.
+        self.assertEqual(self.open_times(1), [])
+        self.assertIn("No open times in the next 14 days.", self.profile(1))
+
+    def test_slot_appears_once_inside_window(self):
+        # Move the clock to Christmas 2030: Ada's Jan 2 slot is now inside the window.
+        self.freeze_clock(datetime(2030, 12, 25, 12, 0, tzinfo=timezone.utc))
+        self.assertEqual(self.open_times(1), [("Thu, Jan 2", ["10:00 AM"])])
+
+    def test_removed_slot_never_shown(self):
+        # Ada's Jan 1 slot was removed by her. Even with it inside the window, it must not show.
+        self.freeze_clock(datetime(2030, 12, 25, 12, 0, tzinfo=timezone.utc))
+        self.assertNotIn("Wed, Jan 1", self.profile(1))
+
+    def test_booked_slot_never_shown(self):
+        # A booked slot would reveal when another student has a session.
+        self.add_slot(2, "2030-12-02T15:00:00Z", status="booked")
+        self.assertEqual(self.open_times(2), [("Sun, Dec 1", ["10:00 AM"])])
+
+    def test_past_slots_never_shown(self):
+        # Ada's 2020 slot is long past. With the real clock it never shows.
+        self.assertNotIn("Jan 1", self.profile(1))
+
+    def test_slot_starting_right_now_not_shown(self):
+        # A slot that starts this exact second can no longer be booked, so it is not shown.
+        self.freeze_clock(datetime(2030, 12, 1, 15, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(self.open_times(2), [])
+
+    def test_slot_one_second_in_future_shown(self):
+        self.freeze_clock(datetime(2030, 12, 1, 14, 59, 59, tzinfo=timezone.utc))
+        self.assertEqual(self.open_times(2), [("Sun, Dec 1", ["10:00 AM"])])
+
+    def test_window_end_edge(self):
+        # Window ends at 2030-12-14 12:00 UTC. A slot at 11:00 is inside; a slot at exactly 12:00 is not.
+        self.add_slot(3, "2030-12-14T11:00:00Z")
+        self.add_slot(3, "2030-12-14T12:00:00Z")
+        self.assertEqual(self.open_times(3), [("Sat, Dec 14", ["6:00 AM"])])
+
+    def test_utc_midnight_groups_into_boston_evening(self):
+        # 00:00 and 01:00 UTC on Dec 2 are 7 PM and 8 PM on Dec 1 in Boston: same day as the 10 AM slot.
+        self.add_slot(2, "2030-12-02T00:00:00Z")
+        self.add_slot(2, "2030-12-02T01:00:00Z")
+        self.assertEqual(self.open_times(2), [("Sun, Dec 1", ["10:00 AM", "7:00 PM", "8:00 PM"])])
+
+    def test_days_and_times_in_order(self):
+        # Slots added out of order still show sorted: earlier days first, earlier times first.
+        self.add_slot(2, "2030-12-03T20:00:00Z")
+        self.add_slot(2, "2030-12-03T14:00:00Z")
+        self.assertEqual(self.open_times(2), [
+            ("Sun, Dec 1", ["10:00 AM"]),
+            ("Tue, Dec 3", ["9:00 AM", "3:00 PM"]),
+        ])
+
+    def test_noon_and_midnight_labels(self):
+        # 17:00 UTC is 12:00 PM (noon) and 05:00 UTC is 12:00 AM (midnight) in Boston in winter.
+        self.add_slot(3, "2030-12-05T05:00:00Z")
+        self.add_slot(3, "2030-12-05T17:00:00Z")
+        self.assertEqual(self.open_times(3), [("Thu, Dec 5", ["12:00 AM", "12:00 PM"])])
+
+    def test_window_setting_controls_query_and_wording(self):
+        # Shrinking AVAILABILITY_DAYS to 1 hides Ben's slot (it is 27 hours away) and updates the text.
+        with patch("app.AVAILABILITY_DAYS", 1):
+            html = self.profile(2)
+            self.assertEqual(self.open_times(2), [])
+            self.assertIn("No open times in the next 1 days.", html)
+            self.assertIn("Next 1 days, Boston time (ET).", html)
+
+    def test_only_booked_slots_means_no_open_times(self):
+        # Noa has a slot, but it is booked, so she shows as having no open times.
+        self.add_slot(3, "2030-12-02T15:00:00Z", status="booked")
+        self.assertEqual(self.open_times(3), [])
+        self.assertIn("No open times in the next 14 days.", self.profile(3))
+
+    def test_other_tutors_slots_not_mixed_in(self):
+        # Ben's Dec 1 slot must not appear on Noa's page.
+        self.assertEqual(self.open_times(3), [])
+
+    def test_open_times_never_show_booked_count_or_student(self):
+        # Nothing about who booked anything reaches the page.
+        self.add_slot(2, "2030-12-02T15:00:00Z", status="booked")
+        html = self.profile(2)
+        for text in ["booked", "Booked", "Dent", "HUID-STU"]:
+            with self.subTest(text=text):
+                self.assertNotIn(text, html)
+
+
+class TestGroupSlotsByDay(unittest.TestCase):
+    """group_slots_by_day on its own, at the daylight saving time edges."""
+
+    def group(self, *starts):
+        return group_slots_by_day([{"start_at": start} for start in starts])
+
+    def test_empty(self):
+        self.assertEqual(self.group(), [])
+
+    def test_summer_offset(self):
+        # In July, Boston is UTC-4: 15:00 UTC is 11:00 AM.
+        self.assertEqual(self.group("2030-07-01T15:00:00Z"), [("Mon, Jul 1", ["11:00 AM"])])
+
+    def test_spring_forward_day(self):
+        # Clocks jump from 2 AM to 3 AM on Sun, Mar 10, 2030. 06:00 UTC is 1 AM (before), 07:00 UTC is 3 AM (after).
+        self.assertEqual(
+            self.group("2030-03-10T06:00:00Z", "2030-03-10T07:00:00Z"),
+            [("Sun, Mar 10", ["1:00 AM", "3:00 AM"])],
+        )
+
+    def test_fall_back_day_keeps_both_one_am_slots(self):
+        # Clocks go back from 2 AM to 1 AM on Sun, Nov 3, 2030, so 1 AM happens twice.
+        # 05:00 UTC and 06:00 UTC are both "1:00 AM" in Boston. Both slots must still be listed.
+        self.assertEqual(
+            self.group("2030-11-03T05:00:00Z", "2030-11-03T06:00:00Z"),
+            [("Sun, Nov 3", ["1:00 AM", "1:00 AM"])],
+        )
+
+    def test_new_year_edge(self):
+        # 03:00 UTC on Jan 1 is 10 PM on New Year's Eve in Boston.
+        self.assertEqual(self.group("2031-01-01T03:00:00Z"), [("Tue, Dec 31", ["10:00 PM"])])
 
 
 if __name__ == "__main__":

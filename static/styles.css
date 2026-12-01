@@ -228,3 +228,35 @@ body {
     clip: rect(0 0 0 0);
     white-space: nowrap;
 }
+
+/* ---------- Open times on the profile page ---------- */
+
+/* "Next 14 days, Boston time" under the heading. */
+.slot-note {
+    color: #555;
+    font-size: 0.9rem;
+}
+
+/* One day's group of times. */
+.slot-day h3 {
+    margin: 0.75rem 0 0.25rem;
+    font-size: 1rem;
+}
+
+/* The times sit side by side as small boxes and wrap onto new lines on narrow screens. */
+.slot-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+/* One time, like "4:00 PM". */
+.slot {
+    border: 1px solid #a51c30;
+    border-radius: 4px;
+    padding: 0.25rem 0.6rem;
+    font-size: 0.9rem;
+}
