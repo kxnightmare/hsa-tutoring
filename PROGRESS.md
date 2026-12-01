@@ -165,3 +165,41 @@ Each entry: what I did, current state, what is next, decisions, and my to-dos.
 **Next**
 - Merge `milestone-2` into `main` and push.
 - Milestone 3: tutor profile page (`/tutors/<id>`), and make each card link to it.
+
+---
+
+## 2026-11-30 (Session 5, work split with Budom)
+
+**What I did**
+- Started the `milestone-3` branch for the tutor profile page.
+- Helped Budom set up the project on his laptop: clone, venv, his own `.env` and SECRET_KEY, seed database, tests, and the local git hooks.
+- Agreed with Budom on how to split the remaining milestones.
+
+**Work split (agreed with Budom)**
+
+| Milestone | Owner |
+|---|---|
+| 3. Tutor profile page | Marcus |
+| 4. Accounts and login | Budom |
+| 5. Booking | Marcus |
+| 6. Student dashboard | Marcus |
+| 7. Tutor view | Budom |
+| 8. Admin view | Budom |
+| 9. Messaging | Whoever is free first |
+| 10. Security pass, README, CS50 design notes | Both |
+
+**Why this split**
+- Milestones 5 to 9 all need login, so milestone 4 starts now, at the same time as milestone 3.
+- I take the student path (profile, booking, student dashboard). Booking runs on the database triggers I built in milestone 1.
+- Budom takes login plus the tutor and admin views, which build straight on top of roles and login checks.
+
+**How Budom and I share one repo**
+- Nobody commits straight to `main`. Every task gets its own branch.
+- Before starting a branch: `git switch main`, then `git pull`.
+- When a branch is done: push it, open a pull request on GitHub, and the other person reviews it before it merges.
+- Login (milestone 4) and booking (milestone 5) get an extra careful review, since they touch passwords and money.
+- Keep branches small and merge often, since Budom and I both edit `app.py`.
+
+**Next**
+- Me: milestone 3, step 1 (the `/tutors/<id>` route and the lookup query).
+- Budom: milestone 4 on the `milestone-4` branch.
