@@ -71,5 +71,43 @@
                 <p>This tutor has not written a bio yet.</p>
             {% endif %}
         </section>
+
+        {#
+          Reviews: newest first, at most max_reviews of them (set in app.py).
+          Each review is anonymous on purpose: app.py never sends any student details to this page.
+        #}
+        <section>
+            <h2>Reviews</h2>
+            {% for review in reviews %}
+                <div class="review">
+                    {#
+                      Stars: "rating" filled stars then empty stars to make five ("★" * 4 repeats it 4 times).
+                      The star characters are typed directly, so no |safe is needed anywhere on this page.
+                      Screen readers skip the star symbols (aria-hidden) and read the words instead.
+                    #}
+                    <p class="review-meta">
+                        <span class="stars" aria-hidden="true">{{ "★" * review.rating }}{{ "☆" * (5 - review.rating) }}</span>
+                        <span class="visually-hidden">{{ review.rating }} out of 5 stars.</span>
+                        Student &middot; {{ review.created_at|boston_month }}
+                    </p>
+
+                    {#
+                      The comment is the student's own text, so Jinja escapes it like the bio.
+                      A rating with no comment just shows the stars.
+                    #}
+                    {% if review.comment %}
+                        <p class="review-comment">{{ review.comment }}</p>
+                    {% endif %}
+                </div>
+            {% else %}
+                {# Runs only when the list is empty. #}
+                <p>No reviews yet.</p>
+            {% endfor %}
+
+            {# If there are more reviews than shown, say so, so the count at the top still makes sense. #}
+            {% if tutor.review_count > reviews|length %}
+                <p class="review-more">Showing the {{ reviews|length }} most recent of {{ tutor.review_count }} reviews.</p>
+            {% endif %}
+        </section>
     </article>
 {% endblock %}

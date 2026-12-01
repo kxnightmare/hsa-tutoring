@@ -210,6 +210,15 @@ def boston_time(utc_text):
     hour = local.strftime("%I").lstrip("0")
     return local.strftime(f"%a, %b {local.day}, {hour}:%M %p")
 
+@app.template_filter("boston_month")
+def boston_month(utc_text):
+    """Turn a stored UTC time like '2026-12-01T03:00:00Z' into 'November 2026' in Boston time.
+    Converting first matters at month edges: 3 AM UTC on Dec 1 is still Nov 30 in Boston."""
+    utc_time = datetime.strptime(utc_text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    # %B is the full month name, %Y the four-digit year.
+    return utc_time.astimezone(BOSTON).strftime("%B %Y")
+
+
 # Subject filter. EXISTS (...) is true when the inner query finds at least one row.
 # Here it asks: "does this tutor have an active link to the chosen subject, and is that subject active?"
 # This is used instead of "subjects.id = ?" in WHERE, because that would also hide the tutor's
@@ -376,6 +385,30 @@ def tutors():
     )
 
 
+# The reviews shown on a tutor's profile page.
+#   - Only student_to_tutor reviews. tutor_to_student reviews are a tutor's notes about a student
+#     and are never public.
+#   - Only visible reviews. An admin can hide a review without deleting it.
+#   - Reviews point at a session, and the session says which tutor taught it (the first ?).
+#   - Newest first. id breaks ties when two reviews share the same second.
+#   - Reviews are anonymous: no student column is selected at all, so no student name, email,
+#     or id can ever reach the page, even by a template mistake. Many students are minors.
+PROFILE_REVIEWS_SQL = """
+    SELECT reviews.rating, reviews.comment, reviews.created_at
+    FROM reviews
+    JOIN sessions ON sessions.id = reviews.session_id
+    WHERE sessions.tutor_id = ?
+        AND reviews.direction = 'student_to_tutor'
+        AND reviews.status = 'visible'
+    ORDER BY reviews.created_at DESC, reviews.id DESC
+    LIMIT ?
+"""
+
+# Show at most this many reviews, newest first, so a tutor with hundreds of reviews
+# does not produce a giant page. The rating summary at the top still counts all of them.
+MAX_REVIEWS_SHOWN = 20
+
+
 # The biggest whole number SQLite can store.
 SQLITE_MAX_INTEGER = 2**63 - 1
 
@@ -403,4 +436,8 @@ def tutor_profile(tutor_id):
     if not rows:
         abort(404)
 
-    return render_template("profile.html", tutor=rows[0])
+    # Reviews are only looked up AFTER the tutor passed the public rules above,
+    # so a hidden tutor's reviews are never even queried.
+    reviews = db.query(PROFILE_REVIEWS_SQL, [tutor_id, MAX_REVIEWS_SHOWN])
+
+    return render_template("profile.html", tutor=rows[0], reviews=reviews, max_reviews=MAX_REVIEWS_SHOWN)
