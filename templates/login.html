@@ -18,8 +18,12 @@
         <p class="form-error" role="alert">{{ error }}</p>
     {% endif %}
 
-    {# method="post" keeps the password out of the URL (URLs end up in browser history and server logs). #}
-    <form class="auth-form" method="post" action="{{ url_for('login') }}">
+    {#
+      method="post" keeps the password out of the URL (URLs end up in browser history and server logs).
+      novalidate turns off the browser's own checks. Browsers check type="email" with old rules that reject
+      accented letters, so josé@example.edu could not even be submitted. The server checks everything instead.
+    #}
+    <form class="auth-form" method="post" action="{{ url_for('login') }}" novalidate>
         {#
           The CSRF token. csrf_token() comes from Flask-WTF. Without this hidden field,
           the server rejects the form with 400 Bad Request.
@@ -47,4 +51,6 @@
 
         <button type="submit">Log in</button>
     </form>
+
+    <p class="muted">New here? <a href="{{ url_for('signup') }}">Create an account</a></p>
 {% endblock %}

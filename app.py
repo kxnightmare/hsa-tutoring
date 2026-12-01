@@ -7,6 +7,9 @@ import os
 # secrets makes truly random values (used once below for a throwaway password).
 import secrets
 
+# sqlite3 is imported here only to recognize its IntegrityError (a write the database refused).
+import sqlite3
+
 # datetime and timezone read the UTC times stored in the database.
 from datetime import datetime, timedelta, timezone
 
@@ -39,8 +42,18 @@ from flask_wtf.csrf import CSRFError, CSRFProtect
 # db is the project's own file, db.py: the one place the website opens the database.
 import db
 
-# auth.py holds the account rules: one standard form for emails, and the check for safe "next" addresses.
-from auth import is_safe_next, normalize_email
+# auth.py holds the account rules: one standard form for emails, the check for safe "next" addresses,
+# and the sign-up checks (names, emails, passwords, graduation years).
+from auth import (
+    MAX_EMAIL_LENGTH,
+    MAX_PASSWORD_LENGTH,
+    email_problem,
+    graduation_years,
+    is_safe_next,
+    name_problem,
+    normalize_email,
+    password_problems,
+)
 
 # Read .env now, before anything below tries to use SECRET_KEY.
 load_dotenv()
@@ -563,12 +576,9 @@ LOGIN_ERROR = "Email or password is incorrect."
 LOCKOUT_ERROR = f"Too many attempts. Try again in {LOCKOUT_MINUTES} minutes."
 MISSING_FIELDS_ERROR = "Enter an email and a password."
 
-# Passwords longer than this are refused without hashing. Hashing is slow on purpose, so hashing a
-# huge "password" (megabytes of text) over and over could tie up the server.
-MAX_PASSWORD_LENGTH = 1000
-
-# The longest an email can be (the same limit as the users table).
-MAX_EMAIL_LENGTH = 254
+# MAX_PASSWORD_LENGTH and MAX_EMAIL_LENGTH come from auth.py, so login and sign-up always use the same limits.
+# Passwords longer than the limit are refused without hashing: hashing is slow on purpose, so hashing
+# a huge "password" (megabytes of text) over and over could tie up the server.
 
 # Statuses that can log in. 'inactive' means taking a break, so those accounts can still sign in and look
 # around. 'deactivated' is the real block.
@@ -617,6 +627,21 @@ def load_logged_in_user():
         return
 
     g.user = user
+
+
+def start_logged_in_session(user_id, remember):
+    """Log this account in: used by the login page and by sign-up, so both work exactly the same way."""
+    # Wipe whatever was in the session first. If an attacker planted a session in this browser
+    # before login ("session fixation"), it does not survive into the logged-in session.
+    session.clear()
+    session["user_id"] = user_id
+
+    # permanent = True keeps the cookie for PERMANENT_SESSION_LIFETIME (30 days).
+    # permanent = False makes it a "browser session" cookie that disappears when the browser closes.
+    session.permanent = remember
+
+    # Record the login time for the admin CRM's "last login" column.
+    db.execute("UPDATE users SET last_login = ? WHERE id = ?", (utc_now().strftime(UTC_FORMAT), user_id))
 
 
 def landing_page(user):
@@ -707,17 +732,7 @@ def login():
         return render_login(LOGIN_ERROR, email, next_url, 401)
 
     # --- Logged in ---
-    # Wipe whatever was in the session first. If an attacker planted a session in this browser
-    # before login ("session fixation"), it does not survive into the logged-in session.
-    session.clear()
-    session["user_id"] = user["id"]
-
-    # permanent = True keeps the cookie for PERMANENT_SESSION_LIFETIME (30 days).
-    # permanent = False makes it a "browser session" cookie that disappears when the browser closes.
-    session.permanent = remember
-
-    # Record the login time for the admin CRM's "last login" column.
-    db.execute("UPDATE users SET last_login = ? WHERE id = ?", (utc_now().strftime(UTC_FORMAT), user["id"]))
+    start_logged_in_session(user["id"], remember)
 
     # Back to the page they were trying to reach (already checked as safe), or the normal landing page.
     return redirect(next_url or landing_page(user))
@@ -897,6 +912,197 @@ def account():
         profile=profile,
         children=children,
     )
+
+
+# ============================================================
+# Sign-up (milestone 4, step 6)
+#   /signup          choose: "I'm a student" or "I'm a parent or guardian"
+#   /signup/student  a student creates their own account (with an optional parent contact)
+#   /signup/parent   a parent creates their own account (children are added in the welcome step)
+# Every form is checked twice: here in Python (friendly messages), then by the database rules (safety net).
+# ============================================================
+
+# Budom's decision: say plainly when an email is taken, with a way to log in instead.
+# Known gap: this confirms the email has an account. The private fix needs email sending (a later milestone).
+EMAIL_TAKEN_ERROR = "An account with this email already exists. Log in instead."
+PASSWORD_MISMATCH_ERROR = "The two passwords don't match."
+PARENT_CONTACT_ERROR = "Fill in the parent's first name, last name, and email, or leave all three empty."
+PARENT_EMAIL_SAME_ERROR = "The parent's email must be different from the student's email."
+GRADUATION_YEAR_ERROR = "Choose a graduation year from the list."
+
+
+def boston_year():
+    """The current year in Boston (on New Year's Eve evening, UTC is already in the next year)."""
+    return utc_now().astimezone(BOSTON).year
+
+
+def email_is_taken(email):
+    """True if a login account already uses this (normalized) email."""
+    return db.query("SELECT 1 FROM users WHERE email = ?", (email,), one=True) is not None
+
+
+def read_account_fields(form):
+    """Read and check the fields both sign-up forms share: names, email, and the password typed twice.
+
+    Returns (values, password, errors). values holds the cleaned-up text to put back in the form.
+    errors maps a field name to a list of messages. The password is returned separately so it can
+    never end up in values (and so never be sent back to the page).
+    """
+    values = {
+        # strip() removes spaces at the start and end, which the database rules do not allow.
+        "first_name": form.get("first_name", "").strip(),
+        "last_name": form.get("last_name", "").strip(),
+        "email": normalize_email(form.get("email", "")),
+    }
+    password = form.get("password", "")
+    confirm = form.get("confirm_password", "")
+    errors = {}
+
+    for field, label in [("first_name", "First name"), ("last_name", "Last name")]:
+        problem = name_problem(values[field], label)
+        if problem:
+            errors[field] = [problem]
+
+    problem = email_problem(values["email"])
+    if problem:
+        errors["email"] = [problem]
+    elif email_is_taken(values["email"]):
+        errors["email"] = [EMAIL_TAKEN_ERROR]
+
+    problems = password_problems(password)
+    if problems:
+        errors["password"] = problems
+    if password != confirm:
+        errors["confirm_password"] = [PASSWORD_MISMATCH_ERROR]
+
+    return values, password, errors
+
+
+def create_account(role, values, password, extra_writes=None):
+    """Create a login account (plus any extra rows) in ONE transaction, and return the new user id.
+
+    extra_writes is an optional function that receives (con, user_id) and writes more rows, like the
+    student profile. If anything fails, nothing is saved. Returns None if the email was taken in the
+    meantime (two sign-ups at the same moment), so the form can say so.
+    """
+    # Hash before opening the transaction: hashing is slow on purpose, and the database should not wait on it.
+    password_hash = generate_password_hash(password)
+    try:
+        with db.transaction() as con:
+            user_id = con.execute(
+                "INSERT INTO users (role, first_name, last_name, email, password_hash) VALUES (?, ?, ?, ?, ?)",
+                (role, values["first_name"], values["last_name"], values["email"], password_hash),
+            ).lastrowid
+            if extra_writes:
+                extra_writes(con, user_id)
+    except sqlite3.IntegrityError:
+        # The usual reason: someone signed up with this email between the check above and this write.
+        if email_is_taken(values["email"]):
+            return None
+        # Any other refusal means the Python checks missed something the database caught.
+        # Let it crash loudly (a 500 page with no details) so the tests and logs show the gap.
+        raise
+    return user_id
+
+
+@app.route("/signup")
+def signup():
+    # Already logged in: no second account from the same browser session.
+    if g.user:
+        return redirect(landing_page(g.user))
+    return render_template("signup.html")
+
+
+@app.route("/signup/student", methods=["GET", "POST"])
+def signup_student():
+    if g.user:
+        return redirect(landing_page(g.user))
+
+    years = graduation_years(boston_year())
+
+    if request.method == "GET":
+        return render_template("signup_student.html", values={}, errors={}, years=years)
+
+    values, password, errors = read_account_fields(request.form)
+
+    # Graduation year: the form sends text, so it is turned into a number and must be one of the offered years.
+    year_text = request.form.get("graduation_year", "").strip()
+    values["graduation_year"] = year_text
+    try:
+        graduation_year = int(year_text)
+    except ValueError:
+        graduation_year = None
+    if graduation_year not in years:
+        errors["graduation_year"] = [GRADUATION_YEAR_ERROR]
+
+    # The optional parent contact: all three fields, or none.
+    for field in ["parent_first_name", "parent_last_name"]:
+        values[field] = request.form.get(field, "").strip()
+    values["parent_email"] = normalize_email(request.form.get("parent_email", ""))
+    parent_fields = [values["parent_first_name"], values["parent_last_name"], values["parent_email"]]
+    has_parent = any(parent_fields)
+    if has_parent:
+        if not all(parent_fields):
+            errors["parent"] = [PARENT_CONTACT_ERROR]
+        else:
+            for field, label in [("parent_first_name", "Parent's first name"), ("parent_last_name", "Parent's last name")]:
+                problem = name_problem(values[field], label)
+                if problem:
+                    errors[field] = [problem]
+            problem = email_problem(values["parent_email"])
+            if problem:
+                errors["parent_email"] = [problem]
+            elif values["parent_email"] == values["email"]:
+                errors["parent_email"] = [PARENT_EMAIL_SAME_ERROR]
+
+    if errors:
+        # 400: the form had problems. Everything typed comes back except the passwords.
+        return render_template("signup_student.html", values=values, errors=errors, years=years), 400
+
+    def write_profile(con, user_id):
+        # Empty parent fields are saved as NULL (None), which the database's all-or-nothing rule expects.
+        con.execute(
+            "INSERT INTO student_profiles (user_id, graduation_year, parent_first_name, parent_last_name, parent_email) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                user_id,
+                graduation_year,
+                values["parent_first_name"] if has_parent else None,
+                values["parent_last_name"] if has_parent else None,
+                values["parent_email"] if has_parent else None,
+            ),
+        )
+
+    user_id = create_account("student", values, password, write_profile)
+    if user_id is None:
+        errors["email"] = [EMAIL_TAKEN_ERROR]
+        return render_template("signup_student.html", values=values, errors=errors, years=years), 400
+
+    # Budom's decision: a new account is logged in straight away (until the browser closes).
+    start_logged_in_session(user_id, remember=False)
+    return redirect(url_for("tutors"))
+
+
+@app.route("/signup/parent", methods=["GET", "POST"])
+def signup_parent():
+    if g.user:
+        return redirect(landing_page(g.user))
+
+    if request.method == "GET":
+        return render_template("signup_parent.html", values={}, errors={})
+
+    values, password, errors = read_account_fields(request.form)
+    if errors:
+        return render_template("signup_parent.html", values=values, errors=errors), 400
+
+    user_id = create_account("parent", values, password)
+    if user_id is None:
+        errors["email"] = [EMAIL_TAKEN_ERROR]
+        return render_template("signup_parent.html", values=values, errors=errors), 400
+
+    start_logged_in_session(user_id, remember=False)
+    # Children are added in the welcome step (step 7). Until that exists, the account page is the next stop.
+    return redirect(url_for("account"))
 
 
 # Logout only accepts POST (a button in a small form), never a plain link. A link could be triggered by

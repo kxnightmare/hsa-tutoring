@@ -5,6 +5,9 @@
 # sqlite3 is Python's built-in library for talking to SQLite databases.
 import sqlite3
 
+# contextmanager turns a function into something usable with "with", like "with db.transaction() as con:".
+from contextlib import contextmanager
+
 # Path finds schema.sql next to this file, no matter which folder the app is started from.
 from pathlib import Path
 
@@ -82,6 +85,44 @@ def execute(sql, params=()):
 
     # lastrowid is the id SQLite gave the row that was just inserted.
     return cursor.lastrowid
+
+
+@contextmanager
+def transaction():
+    """Run several writes as ONE all-or-nothing change.
+
+    Usage:
+        with db.transaction() as con:
+            user_id = con.execute("INSERT INTO users ...", (...)).lastrowid
+            con.execute("INSERT INTO student_profiles ...", (user_id, ...))
+
+    If every statement inside works, they are all saved together at the end.
+    If ANY of them fails (a CHECK rule, a duplicate email, a Python error), none of them are saved,
+    so the database never ends up with half an account.
+
+    Inside the block, use con.execute(...), not db.execute(...): db.execute saves after every single
+    statement, which would break the all-or-nothing promise.
+    """
+    con = get_db()
+
+    # A transaction already open here would mean an earlier write was never saved or undone.
+    # Refusing is safer than silently folding that unknown change into this one.
+    if con.in_transaction:
+        raise RuntimeError("A transaction is already open on this connection.")
+
+    # BEGIN starts the transaction: from here on, nothing is permanent until COMMIT.
+    con.execute("BEGIN")
+    try:
+        # Hand the connection to the code inside the "with" block, and wait for it to finish.
+        yield con
+    except BaseException:
+        # Something inside failed: undo every write since BEGIN, then let the error carry on
+        # so the caller still finds out what went wrong.
+        con.rollback()
+        raise
+    else:
+        # Everything worked: save all the writes at once.
+        con.commit()
 
 
 def init_db():

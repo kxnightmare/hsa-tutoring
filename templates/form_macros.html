@@ -1,0 +1,28 @@
+{#
+  form_macros.html holds small reusable pieces for forms.
+  A Jinja "macro" works like a function for HTML: write it once, call it from any template.
+  Use it with:  {% from "form_macros.html" import field_errors %}
+#}
+
+{#
+  field_errors(errors, name) shows every error message for one field, right under that field.
+  errors is a dictionary like {"password": ["Password needs at least one number."]}.
+  The id matches the input's aria-describedby, so screen readers read the message with the field.
+#}
+{% macro field_errors(errors, name) %}
+    {% if errors.get(name) %}
+        <ul class="field-errors" id="{{ name }}-errors">
+            {% for message in errors[name] %}
+                <li>{{ message }}</li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+{% endmacro %}
+
+{#
+  described_by(errors, name) adds aria-describedby="name-errors" to an input only when it has errors,
+  and aria-invalid="true" so assistive technology knows the field needs fixing.
+#}
+{% macro described_by(errors, name) -%}
+    {% if errors.get(name) %} aria-describedby="{{ name }}-errors" aria-invalid="true"{% endif %}
+{%- endmacro %}

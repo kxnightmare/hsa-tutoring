@@ -13,7 +13,15 @@ import unittest
 from pathlib import Path
 
 # The functions under test.
-from auth import is_safe_next, normalize_email
+from auth import (
+    email_problem,
+    graduation_years,
+    has_hidden_characters,
+    is_safe_next,
+    name_problem,
+    normalize_email,
+    password_problems,
+)
 
 # schema.sql lives one folder up from this file (tests/ -> project folder).
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema.sql"
@@ -153,6 +161,99 @@ class TestIsSafeNext(unittest.TestCase):
         for url in ["", None, 0, ["/tutors"], b"/tutors"]:
             with self.subTest(url=repr(url)):
                 self.assertFalse(is_safe_next(url))
+
+
+
+class TestPasswordRules(unittest.TestCase):
+    """Budom's rules: at least 10 characters, at least one number, at least one symbol."""
+
+    def test_good_passwords_pass(self):
+        for password in ["Correct-horse-7", "abcdefgh1!", "1234567890!", "pass word 1 !", "x" * 990 + "1!", "ñandú-2024-río"]:
+            with self.subTest(password=password[:20]):
+                self.assertEqual(password_problems(password), [])
+
+    def test_exactly_ten_characters_is_enough_and_nine_is_not(self):
+        self.assertEqual(password_problems("abcdefgh1!"), [])
+        self.assertIn("at least 10 characters", password_problems("abcdefg1!")[0])
+
+    def test_missing_number_or_symbol(self):
+        self.assertEqual(password_problems("abcdefghij!"), ["Password needs at least one number."])
+        self.assertEqual(password_problems("abcdefghij1"), ["Password needs at least one symbol, like ! or #."])
+
+    def test_every_problem_is_listed_at_once(self):
+        self.assertEqual(len(password_problems("abc")), 3)  # too short, no number, no symbol
+        self.assertEqual(len(password_problems("")), 3)
+
+    def test_a_space_is_not_a_symbol(self):
+        self.assertIn("Password needs at least one symbol, like ! or #.", password_problems("pass word 12"))
+
+    def test_letters_from_other_alphabets_are_letters_not_symbols(self):
+        # é, ñ, and Greek letters are letters, so they do not count as the symbol.
+        self.assertIn("Password needs at least one symbol, like ! or #.", password_problems("éñαβγδεζη1"))
+
+    def test_emoji_counts_as_a_symbol(self):
+        self.assertEqual(password_problems("smiley1234🙂"), [])
+
+    def test_length_limits(self):
+        self.assertEqual(password_problems("x" * 998 + "1!"), [])  # exactly 1000
+        self.assertIn("Password can be at most 1000 characters.", password_problems("x" * 999 + "1!"))
+
+    def test_hidden_characters_are_refused(self):
+        for password in ["abcdefgh1!\t", "abc\x00defgh1!", "abcdefgh1!\n"]:
+            with self.subTest(password=repr(password)):
+                self.assertIn("Password can't contain tabs, line breaks, or other hidden characters.", password_problems(password))
+
+
+class TestEmailProblem(unittest.TestCase):
+
+    def test_good_emails_pass(self):
+        for email in ["a@b.co", "maya.chen@example.edu", "josé@example.edu", "a+tag@sub.example.edu", "x" * 240 + "@example.edu"]:
+            with self.subTest(email=email[:30]):
+                self.assertIsNone(email_problem(email))
+
+    def test_bad_shapes_are_refused(self):
+        for email in ["a", "a@b", "@b.co", "a@", "a@@b.co", "a@b@c.co", "a@.co", "a@b.", "a b@c.co", "a@b.co\n", "a\x00@b.co"]:
+            with self.subTest(email=repr(email)):
+                self.assertIsNotNone(email_problem(email))
+
+    def test_empty_and_too_long(self):
+        self.assertEqual(email_problem(""), "Enter an email address.")
+        self.assertIn("at most 254", email_problem("x" * 250 + "@x.edu"))
+
+
+class TestNameProblem(unittest.TestCase):
+
+    def test_real_names_pass(self):
+        for name in ["Maya", "Mary-Kate", "O'Neil", "José", "Nguyễn", "李", "Jean Paul", "x" * 100]:
+            with self.subTest(name=name):
+                self.assertIsNone(name_problem(name, "First name"))
+
+    def test_bad_names_are_refused_with_the_label(self):
+        self.assertEqual(name_problem("", "Last name"), "Enter a last name.")
+        self.assertIn("Last name can be at most 100", name_problem("x" * 101, "Last name"))
+        self.assertIn("can't contain tabs", name_problem("Ma\tya", "First name"))
+        for formula in ["=SUM(A1)", "+1", "@cmd"]:
+            with self.subTest(name=formula):
+                self.assertIn("can't start with", name_problem(formula, "First name"))
+
+
+class TestGraduationYearsAndHiddenCharacters(unittest.TestCase):
+
+    def test_this_year_up_to_13_years_ahead(self):
+        years = graduation_years(2026)
+        self.assertEqual(years[0], 2026)
+        self.assertEqual(years[-1], 2039)
+        self.assertEqual(len(years), 14)
+
+    def test_range_moves_forward_every_year(self):
+        self.assertEqual(graduation_years(2030)[0], 2030)
+        self.assertEqual(graduation_years(2030)[-1], 2043)
+
+    def test_hidden_character_check(self):
+        self.assertFalse(has_hidden_characters("Normal text, with punctuation!"))
+        for text in ["\t", "\n", "\r", "\x00", "\x1f", "\x7f"]:
+            with self.subTest(text=repr(text)):
+                self.assertTrue(has_hidden_characters("a" + text + "b"))
 
 
 if __name__ == "__main__":

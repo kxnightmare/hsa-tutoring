@@ -1,0 +1,25 @@
+{#
+  signup.html: the first sign-up page. It only asks who is creating the account,
+  then links to the matching form. No JavaScript needed (Budom's decision).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Sign up | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Create an account</h1>
+    <p>Who is creating this account?</p>
+
+    <div class="signup-choices">
+        <a class="signup-choice" href="{{ url_for('signup_student') }}">
+            <strong>I'm a student</strong>
+            <span class="muted">Sign up with my own email.</span>
+        </a>
+        <a class="signup-choice" href="{{ url_for('signup_parent') }}">
+            <strong>I'm a parent or guardian</strong>
+            <span class="muted">One account for all my children.</span>
+        </a>
+    </div>
+
+    <p class="muted">Already registered? <a href="{{ url_for('login') }}">Log in</a></p>
+{% endblock %}

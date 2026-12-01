@@ -138,6 +138,15 @@ class TestLoginPage(LoginTestCase):
         self.assertIn('method="post"', html)
         self.assertRegex(html, r'name="csrf_token" value="[^"]+"')
 
+    def test_email_forms_turn_off_the_browsers_own_email_check(self):
+        # Browsers check type="email" with old rules that reject accented letters, which blocked
+        # josé@example.edu from even submitting. novalidate leaves all checking to the server.
+        for path in ["/login", "/signup/student", "/signup/parent"]:
+            with self.subTest(path=path):
+                html = self.client.get(path).get_data(as_text=True)
+                form_tag = re.search(r'<form class="auth-form"[^>]*>', html).group(0)
+                self.assertIn("novalidate", form_tag)
+
     def test_nav_shows_log_in_when_logged_out(self):
         html = self.client.get("/").get_data(as_text=True)
         self.assertIn('href="/login"', html)
