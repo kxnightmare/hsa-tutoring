@@ -408,11 +408,13 @@ class TestWholeSchema(TablesTestCase):
         tables = [row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
         # The exact list of tables (this used to be a count of 10). Naming them means a new, renamed, or
         # missing table fails here, so nobody adds a table without checking it follows the never-delete rule.
-        # Milestone 4 added parent_students (parent accounts) and the three student sign-up tables.
+        # Milestone 4 added parent_students (parent accounts), the three student sign-up tables,
+        # and failed_logins (rate limiting).
         self.assertEqual(sorted(tables), sorted([
             "users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
             "packages", "package_tutors", "purchases", "sessions", "reviews",
             "parent_students", "student_profiles", "student_intake", "student_intake_subjects",
+            "failed_logins",
         ]))
         for table in tables:
             with self.subTest(table=table):

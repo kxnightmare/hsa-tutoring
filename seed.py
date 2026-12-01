@@ -281,7 +281,7 @@ def main():
     # --- Summary, printed so it is clear the seed worked ---
     for table in ["users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
                   "packages", "package_tutors", "purchases", "sessions", "reviews", "parent_students",
-                  "student_profiles", "student_intake", "student_intake_subjects"]:
+                  "student_profiles", "student_intake", "student_intake_subjects", "failed_logins"]:
         count = db.query(f"SELECT count(*) AS n FROM {table}", one=True)["n"]  # table names come from the list above, never from user input
         print(f"{table:24} {count}")
 

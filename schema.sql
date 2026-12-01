@@ -21,6 +21,7 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS failed_logins;
 DROP TABLE IF EXISTS student_intake_subjects;
 DROP TABLE IF EXISTS student_intake;
 DROP TABLE IF EXISTS student_profiles;
@@ -1101,4 +1102,56 @@ FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
 BEGIN
     UPDATE student_intake_subjects SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
     WHERE student_id = NEW.student_id AND subject_id = NEW.subject_id;
+END;
+
+
+-- ============================================================
+-- failed_logins: one row for every wrong email or password typed on the login page (milestone 4).
+-- Used for rate limiting: after 5 failures for the same email within 15 minutes, the login page
+-- refuses to check any more passwords for that email until the oldest failure is 15 minutes old.
+-- This stops someone from guessing passwords over and over. (The 5 and 15 live in Python, so they
+-- can be tuned without rebuilding the database.)
+-- This table is never shown on any page. It is not linked to users on purpose: it also records emails
+-- that have no account, and the lockout must behave the same for both, so it reveals nothing.
+-- ============================================================
+
+CREATE TABLE failed_logins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- email: exactly what was typed, after auth.normalize_email (trimmed, lowercased).
+    -- It does NOT have to belong to a real account, so there is no email-shape rule and no foreign key.
+    -- Still capped and cleaned like other text, because an attacker controls this value:
+    --   1 to 254 characters, no hidden null byte, no tabs or line breaks (they would break a CSV export).
+    email TEXT NOT NULL COLLATE NOCASE CHECK (
+        length(email) BETWEEN 1 AND 254 AND instr(email, char(0)) = 0
+        AND NOT (email GLOB '*[' || char(9, 10, 13) || ']*')
+    ),
+
+    -- created_at is the moment of the failed attempt. The lockout counts rows newer than 15 minutes ago.
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    -- updated_at exists because every table has one (project rule 2). A failed login is a fact about
+    -- the past and is never edited, so it always equals created_at.
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+-- An index is like a book's index: it lets the database jump straight to one email's recent failures
+-- instead of reading every row. The lockout check runs on every login, so this keeps it fast as the table grows.
+CREATE INDEX failed_logins_by_email_and_time ON failed_logins (email, created_at);
+
+-- Failed logins are a record of what happened, so they can never be edited.
+-- Otherwise someone with database access could quietly reset a lockout by changing the times.
+CREATE TRIGGER failed_logins_no_update
+BEFORE UPDATE ON failed_logins
+BEGIN
+    SELECT RAISE(ABORT, 'Failed logins are a record and are never edited.');
+END;
+
+CREATE TRIGGER failed_logins_no_delete
+BEFORE DELETE ON failed_logins
+BEGIN
+    SELECT RAISE(ABORT, 'Failed logins are never deleted.');
 END;
