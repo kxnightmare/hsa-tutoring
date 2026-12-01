@@ -242,3 +242,22 @@ Each entry: what I did, current state, what is next, decisions, and my to-dos.
 **Next**
 - Merge milestone 3 into `main` through a pull request.
 - Milestone 5 (booking) once Budom's login (milestone 4) is merged.
+
+---
+
+## 2026-11-30 (Session 6, new way of working with Budom)
+
+**What changed**
+- After talking with the CS50 TF, Budom and I agreed on a new setup: all work happens on my laptop. On Budom's milestones (4, 7, 8), Budom sits at the laptop and drives.
+- Design choices on Budom's milestones are Budom's. Design choices on mine (3, 5, 6) are mine. For the shared ones (9, 10), the split gets agreed and written down before starting.
+- Every commit on Budom's milestones lists Budom as a co-author, so GitHub credits both accounts. Progress entries for those milestones name both Budom and me in the heading.
+- Only one milestone branch is open at a time, since there is only one laptop.
+- Updated CONTRIBUTING.md to match. The milestone split from Session 5 stays the same.
+- Correction to Session 5: the setup on Budom's laptop was planned but never finished, and is no longer needed.
+
+**Why**
+- One laptop means one repo, one database, and one set of git hooks, with no setup to repeat and no merge conflicts between two copies.
+- Budom still owns his milestones and the credit for them, and the git history shows it.
+
+**Next**
+- Milestone 4 (accounts and login), with Budom driving and making the design calls.

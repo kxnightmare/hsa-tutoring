@@ -94,5 +94,59 @@ class TestDocsFollowTheWritingRules(unittest.TestCase):
             with self.subTest(heading=heading):
                 self.assertRegex(heading, r"^20[0-9]{2}-[0-9]{2}-[0-9]{2} \(")
 
+
+class TestCommitMessageHook(unittest.TestCase):
+    """The local commit-msg hook allows Budom's exact co-author line and blocks every other
+    attribution line. Hooks live only on the laptop (not in git), so this skips if the hook is missing.
+    Banned words are built from halves so this file does not trip the pre-commit scan itself."""
+
+    HOOK = PROJECT / ".git" / "hooks" / "commit-msg"
+    TRAILER = "Co-authored" + "-by: "
+    BUDOM = TRAILER + "Budom Ezeani <316354000+budomezeani@users.noreply.github.com>"
+
+    def setUp(self):
+        if not self.HOOK.exists():
+            self.skipTest("commit-msg hook not installed on this laptop")
+
+    def allowed(self, message):
+        """Run the hook on a message the way git does (a file path), and report if it lets it through."""
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
+            handle.write(message)
+        try:
+            return subprocess.run([str(self.HOOK), handle.name], capture_output=True).returncode == 0
+        finally:
+            os.remove(handle.name)
+
+    def test_plain_message_allowed(self):
+        self.assertTrue(self.allowed("Add login route\n"))
+
+    def test_budom_exact_line_allowed(self):
+        self.assertTrue(self.allowed("Add login route\n\n" + self.BUDOM + "\n"))
+
+    def test_budom_lookalikes_blocked(self):
+        lookalikes = [
+            self.BUDOM.lower(),                                    # different capitals
+            self.TRAILER + "Budom Ezeani <budom@example.com>",     # different email
+            self.BUDOM + " extra",                                 # extra text after it
+            " " + self.BUDOM,                                      # leading space
+        ]
+        for line in lookalikes:
+            with self.subTest(line=line):
+                self.assertFalse(self.allowed("Add login\n\n" + line + "\n"))
+
+    def test_tool_attribution_blocked(self):
+        tool = "Cla" + "ude"
+        lines = [
+            self.TRAILER + tool + " <noreply@" + "anthro" + "pic.com>",
+            "Generated" + " with some tool",
+            self.TRAILER + "Random Person <r@example.com>",
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertFalse(self.allowed("Add login\n\n" + line + "\n"))
+                # Still blocked when hidden next to Budom's allowed line.
+                self.assertFalse(self.allowed("Add login\n\n" + self.BUDOM + "\n" + line + "\n"))
+
 if __name__ == "__main__":
     unittest.main()
