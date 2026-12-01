@@ -95,7 +95,13 @@
 
                 {# The card's text: name, headline, subjects, and format labels. #}
                 <div class="tutor-info">
-                    <h2>{{ name }}</h2>
+                    {#
+                      The name links to the tutor's profile page. url_for builds the address from the route's
+                      function name (tutor_profile in app.py), so the links stay correct if the URL pattern changes.
+                      The "card-link" class stretches this one link over the whole card (see styles.css),
+                      so clicking anywhere on the card opens the profile, while screen readers still hear one link.
+                    #}
+                    <h2><a class="card-link" href="{{ url_for('tutor_profile', tutor_id=tutor.id) }}">{{ name }}</a></h2>
 
                     {# Some tutors may not have written a headline yet, so only show it if there is one. #}
                     {% if tutor.headline %}

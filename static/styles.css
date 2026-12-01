@@ -63,6 +63,8 @@ body {
 
 /* One tutor card: white box with a light border and rounded corners, photo beside the text. */
 .tutor-card {
+    /* position: relative lets the stretched card link below cover exactly this card and nothing more. */
+    position: relative;
     display: flex;
     gap: 1rem;
     background: white;
@@ -259,4 +261,29 @@ body {
     border-radius: 4px;
     padding: 0.25rem 0.6rem;
     font-size: 0.9rem;
+}
+
+/* ---------- Clickable directory cards ---------- */
+
+/* The tutor name link on a card: same color as normal text, underlined only on hover. */
+.card-link {
+    color: inherit;
+    text-decoration: none;
+}
+
+/* An invisible box attached to the name link that covers the whole card (::after adds it).
+   Clicking anywhere on the card clicks the link, without wrapping the whole card in an <a>. */
+.card-link::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+}
+
+/* Feedback when the mouse is over a card, or the link has keyboard focus (Tab key). */
+.tutor-card:hover {
+    border-color: #a51c30;
+}
+.card-link:hover,
+.card-link:focus {
+    text-decoration: underline;
 }

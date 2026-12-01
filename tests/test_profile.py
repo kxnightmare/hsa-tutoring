@@ -645,5 +645,88 @@ class TestGroupSlotsByDay(unittest.TestCase):
         self.assertEqual(self.group("2031-01-01T03:00:00Z"), [("Tue, Dec 31", ["10:00 PM"])])
 
 
+class TestDirectoryLinks(ProfileTestCase):
+    """The directory cards link to profile pages (milestone 3, step 5)."""
+
+    def card_links(self, query=""):
+        """Return (href, name) for every card link on /tutors, in page order."""
+        return re.findall(r'<h2><a class="card-link" href="(.*?)">(.*?)</a></h2>', self.page(query))
+
+    def test_each_card_links_to_its_own_profile(self):
+        # Ada (id 1), Benny K (id 2), and Noa (id 3), in the default Recommended order.
+        self.assertEqual(self.card_links(), [
+            ("/tutors/1", "Ada L"),
+            ("/tutors/2", "Benny K"),
+            ("/tutors/3", "Noa P"),
+        ])
+
+    def test_every_link_opens_the_matching_profile(self):
+        # Following each link loads a profile whose heading is the same name as the card.
+        for href, name in self.card_links():
+            with self.subTest(link=href):
+                response = self.client.get(href)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(f"<h1>{name}</h1>", response.get_data(as_text=True))
+
+    def test_one_link_per_card(self):
+        # Exactly one card-link per card, so screen readers announce each tutor once.
+        html = self.page()
+        self.assertEqual(html.count('class="card-link"'), html.count('class="tutor-card"'))
+
+    def test_no_links_to_hidden_tutors(self):
+        # Pat, Hal, and Dee (ids 4, 5, 6) are hidden, so no link to them may appear, even when filtering
+        # by Calculus (which all three teach) or searching for their names.
+        for query in ["", "?subject=1", "?q=Pat", "?q=Hal", "?q=Dee", "?format=online"]:
+            html = self.page(query)
+            for hidden_id in [4, 5, 6]:
+                with self.subTest(query=query, tutor=hidden_id):
+                    self.assertNotIn(f'href="/tutors/{hidden_id}"', html)
+
+    def test_links_still_work_with_filters(self):
+        # With a filter or search active, the remaining cards still link correctly.
+        self.assertEqual(self.card_links("?subject=3"), [("/tutors/2", "Benny K")])
+        self.assertEqual(self.card_links("?q=proofs"), [("/tutors/1", "Ada L")])
+
+    def test_links_do_not_carry_the_search_along(self):
+        # The link is just /tutors/<id>. The visitor's search text is never copied into it.
+        for href, _ in self.card_links("?q=Ada&sort=name&format=online"):
+            with self.subTest(link=href):
+                self.assertRegex(href, r"^/tutors/[0-9]+$")
+
+    def test_link_text_is_escaped(self):
+        # A display name with HTML in it shows as text inside the link, never as real tags.
+        self.run_sql("UPDATE tutor_profiles SET display_name = ? WHERE user_id = 3", ("<i>Noa</i>",))
+        html = self.page()
+        self.assertIn('href="/tutors/3">&lt;i&gt;Noa&lt;/i&gt;</a>', html)
+        self.assertNotIn("<i>Noa</i>", html)
+
+    def test_profile_back_link_returns_to_directory(self):
+        # The round trip works: directory -> profile -> "All tutors" -> directory.
+        self.assertIn('href="/tutors"', self.profile(1))
+        self.assertEqual(self.client.get("/tutors").status_code, 200)
+
+    def test_empty_directory_has_no_links(self):
+        # A search that matches nobody shows the empty message and no card links.
+        self.assertEqual(self.card_links("?q=zzzznobody"), [])
+
+
+class TestDebugModeOff(unittest.TestCase):
+    """Debug mode shows an error page that can run Python code. It is only for "flask run --debug"
+    on a personal laptop, and must never be switched on in the code itself."""
+
+    def test_app_does_not_start_in_debug_mode(self):
+        self.assertFalse(app.debug)
+
+    def test_crash_page_shows_no_code_or_traceback(self):
+        # With debug off, a crash returns a plain 500 page with no code, file paths, or traceback.
+        with patch("app.db.query", side_effect=RuntimeError("secret internal detail")):
+            response = app.test_client().get("/tutors/1")
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 500)
+        for leak in ["secret internal detail", "Traceback", "app.py", "/Users/"]:
+            with self.subTest(text=leak):
+                self.assertNotIn(leak, html)
+
+
 if __name__ == "__main__":
     unittest.main()
