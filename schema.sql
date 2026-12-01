@@ -21,6 +21,7 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS parent_students;
 DROP TABLE IF EXISTS reviews;
 DROP TABLE IF EXISTS sessions;
 DROP TABLE IF EXISTS purchases;
@@ -34,8 +35,10 @@ DROP TABLE IF EXISTS users;
 
 
 -- ============================================================
--- users: every person who can log in (students, tutors, and admins).
+-- users: every account (students, parents, tutors, and admins).
 -- Tutor-only details (bio, subjects, photo) live in tutor_profiles below.
+-- Most rows can log in. The one exception is a child added by a parent: that child has no email or
+-- password, and the parent logs in for them (see parent_students below).
 -- ============================================================
 
 CREATE TABLE users (
@@ -44,8 +47,9 @@ CREATE TABLE users (
     -- so an id always points to the same person (important for CRM syncs).
     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
-    -- role: what kind of account this is. CHECK only allows these three exact lowercase values.
-    role TEXT NOT NULL CHECK (role IN ('student', 'tutor', 'admin')),
+    -- role: what kind of account this is. CHECK only allows these four exact lowercase values.
+    -- 'parent' is a parent or guardian who manages one or more children's accounts (milestone 4).
+    role TEXT NOT NULL CHECK (role IN ('student', 'parent', 'tutor', 'admin')),
 
     -- Names. NOT NULL alone still allows '' (an empty string), so the CHECK also requires:
     --   name = trim(name)          no spaces at the start or end (this also rules out a name that is only spaces)
@@ -64,21 +68,25 @@ CREATE TABLE users (
         AND NOT (last_name GLOB '*[' || char(9, 10, 13) || ']*') AND substr(last_name, 1, 1) NOT IN ('=', '+', '@')
     ),
 
-    -- email: used to log in. UNIQUE means two accounts can never share an email.
+    -- email: used to log in. Empty (NULL) only for a child whose parent logs in for them (see the CHECK at the end).
+    -- UNIQUE means two accounts can never share an email. Empty emails do not count as duplicates of each other.
     -- COLLATE NOCASE makes UNIQUE ignore capital letters, so Alex@x.edu and alex@x.edu count as the same.
     -- The CHECK is a basic shape test, not full validation (Python will validate more carefully):
     --   LIKE '_%@_%._%'           something, then @, then something, a dot, something
     --   instr(email, ' ') = 0     no spaces anywhere
     --   length up to 254          the longest a real email address can be
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (
-        email LIKE '_%@_%._%' AND instr(email, ' ') = 0 AND length(email) <= 254 AND instr(email, char(0)) = 0
-        AND NOT (email GLOB '*[' || char(9, 10, 13) || ']*')
+    -- (Python also lowercases every email first with auth.normalize_email, because NOCASE only covers A to Z.)
+    email TEXT UNIQUE COLLATE NOCASE CHECK (
+        email IS NULL
+        OR (email LIKE '_%@_%._%' AND instr(email, ' ') = 0 AND length(email) <= 254 AND instr(email, char(0)) = 0
+            AND NOT (email GLOB '*[' || char(9, 10, 13) || ']*'))
     ),
 
     -- password_hash: NEVER the real password, only the scrambled version werkzeug produces.
     -- werkzeug hashes always start with 'scrypt:' or 'pbkdf2:'. Requiring that prefix means
     -- a plain-text password can never be saved here by mistake.
-    password_hash TEXT NOT NULL CHECK (password_hash LIKE 'scrypt:%' OR password_hash LIKE 'pbkdf2:%'),
+    -- Empty (NULL) only for a child whose parent logs in for them (see the CHECK at the end).
+    password_hash TEXT CHECK (password_hash IS NULL OR password_hash LIKE 'scrypt:%' OR password_hash LIKE 'pbkdf2:%'),
 
     -- student_number: optional, because tutors and admins do not have one. Capped at 50 characters.
     student_number TEXT CHECK (student_number IS NULL OR (length(student_number) BETWEEN 1 AND 50 AND NOT (student_number GLOB '*[' || char(9, 10, 13) || ']*'))),
@@ -102,7 +110,15 @@ CREATE TABLE users (
     last_login TEXT CHECK (
         last_login IS NULL
         OR last_login IS strftime('%Y-%m-%dT%H:%M:%SZ', last_login)
-    )
+    ),
+
+    -- Login rules for the whole row. A CHECK that compares two columns goes after all the columns.
+    --   (email IS NULL) = (password_hash IS NULL)   an account has BOTH an email and a password, or NEITHER.
+    --                                               Half a login (an email with no password) is never allowed.
+    --   email IS NOT NULL OR role = 'student'       only a student can be login-free (a child a parent manages).
+    --                                               Parents, tutors, and admins always log in themselves.
+    CHECK ((email IS NULL) = (password_hash IS NULL)),
+    CHECK (email IS NOT NULL OR role = 'student')
 );
 
 -- A TRIGGER is a small rule the database runs automatically when something happens to a table.
@@ -133,6 +149,96 @@ FOR EACH ROW WHEN OLD.role = 'tutor' AND NEW.role <> 'tutor'
     AND EXISTS (SELECT 1 FROM tutor_profiles WHERE user_id = OLD.id)
 BEGIN
     SELECT RAISE(ABORT, 'This user has a tutor profile, so their role must stay tutor.');
+END;
+
+-- The same idea for families: a parent linked to a child must stay a parent,
+-- and a child linked to a parent must stay a student. Otherwise the link would point at the wrong kind of account.
+CREATE TRIGGER users_keep_family_roles
+BEFORE UPDATE OF role ON users
+FOR EACH ROW WHEN NEW.role IS NOT OLD.role AND (
+    (OLD.role = 'parent' AND EXISTS (SELECT 1 FROM parent_students WHERE parent_id = OLD.id))
+    OR (OLD.role = 'student' AND EXISTS (SELECT 1 FROM parent_students WHERE student_id = OLD.id))
+)
+BEGIN
+    SELECT RAISE(ABORT, 'This user is part of a parent and child link, so their role cannot change.');
+END;
+
+
+-- ============================================================
+-- parent_students: which parent manages which child (milestone 4).
+-- One parent can have several children (siblings), and a child could later have two parents.
+-- Sessions, purchases, and reviews still belong to the CHILD, so the booking rules do not change.
+-- ============================================================
+
+CREATE TABLE parent_students (
+    -- The parent. Must be a real user (the triggers below also require role 'parent').
+    parent_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- The child. Must be a real user (the triggers below also require role 'student').
+    student_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- 'active' while the parent manages this child, 'removed' after the link ends. Rows are never deleted.
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- Nobody can be their own parent.
+    CHECK (parent_id <> student_id),
+
+    -- The same parent + child pair can only appear once.
+    PRIMARY KEY (parent_id, student_id)
+);
+
+-- A link must join a parent account to a student account.
+-- The || ':' || trick checks both roles in one comparison, like 'parent:student'.
+CREATE TRIGGER parent_students_roles_insert
+BEFORE INSERT ON parent_students
+FOR EACH ROW WHEN
+    (SELECT role FROM users WHERE id = NEW.parent_id) || ':' || (SELECT role FROM users WHERE id = NEW.student_id)
+    IS NOT 'parent:student'
+BEGIN
+    SELECT RAISE(ABORT, 'A parent link must join a parent account to a student account.');
+END;
+
+-- A link cannot be moved to a different parent or child after it is made. End it and make a new one instead.
+CREATE TRIGGER parent_students_link_is_fixed
+BEFORE UPDATE OF parent_id, student_id ON parent_students
+FOR EACH ROW WHEN NEW.parent_id IS NOT OLD.parent_id OR NEW.student_id IS NOT OLD.student_id
+BEGIN
+    SELECT RAISE(ABORT, 'A parent link cannot be moved. Set status to removed and add a new link.');
+END;
+
+-- A child with no login of their own can only be reached through a parent.
+-- Removing that child's last active parent link would lock the account away from everyone, so it is refused.
+CREATE TRIGGER parent_students_keep_last_parent
+BEFORE UPDATE OF status ON parent_students
+FOR EACH ROW WHEN OLD.status = 'active' AND NEW.status = 'removed'
+    AND (SELECT email FROM users WHERE id = OLD.student_id) IS NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM parent_students
+        WHERE student_id = OLD.student_id AND status = 'active' AND parent_id <> OLD.parent_id
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'This child has no login, so their last parent link cannot be removed.');
+END;
+
+CREATE TRIGGER parent_students_no_delete
+BEFORE DELETE ON parent_students
+BEGIN
+    SELECT RAISE(ABORT, 'Parent links are never deleted. Set status to removed instead.');
+END;
+
+CREATE TRIGGER parent_students_touch_updated_at
+AFTER UPDATE ON parent_students
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE parent_students SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE parent_id = NEW.parent_id AND student_id = NEW.student_id;
 END;
 
 

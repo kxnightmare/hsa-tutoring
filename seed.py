@@ -126,6 +126,15 @@ def main():
             password_hash, "student", first, last, f"{first.lower()}.{last.lower().replace(chr(39), '')}@example.edu", f"S{1000 + i}"
         )
 
+    # --- A family: one parent who manages two children (siblings) ---
+    # The parent logs in with their own email and the dev password.
+    # The children have no email or password (None becomes NULL), because the parent logs in for them.
+    parent_id = add_user(password_hash, "parent", "Paula", "Rivera", "paula.rivera@example.edu")
+    for child_first in ["Sofia", "Diego"]:
+        child_id = add_user(None, "student", child_first, "Rivera", None)
+        db.execute("INSERT INTO parent_students (parent_id, student_id) VALUES (?, ?)", (parent_id, child_id))
+        students[child_first] = child_id
+
     # --- Packages (prices in cents, lengths in minutes) ---
     packages_data = [
         ("Free Consultation", "A short intro call to find the right tutor.", 15, 0, ["Avery", "Jordan", "Priya", "Mateo", "Sam", "Riley"]),
@@ -234,7 +243,7 @@ def main():
 
     # --- Summary, printed so it is clear the seed worked ---
     for table in ["users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
-                  "packages", "package_tutors", "purchases", "sessions", "reviews"]:
+                  "packages", "package_tutors", "purchases", "sessions", "reviews", "parent_students"]:
         count = db.query(f"SELECT count(*) AS n FROM {table}", one=True)["n"]  # table names come from the list above, never from user input
         print(f"{table:20} {count}")
 

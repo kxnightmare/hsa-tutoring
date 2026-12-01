@@ -406,7 +406,14 @@ class TestReviews(TablesTestCase):
 class TestWholeSchema(TablesTestCase):
     def test_every_table_blocks_delete(self):
         tables = [row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")]
-        self.assertEqual(len(tables), 10)
+        # The exact list of tables (this used to be a count of 10). Naming them means a new, renamed, or
+        # missing table fails here, so nobody adds a table without checking it follows the never-delete rule.
+        # parent_students was added in milestone 4 for parent accounts.
+        self.assertEqual(sorted(tables), sorted([
+            "users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
+            "packages", "package_tutors", "purchases", "sessions", "reviews",
+            "parent_students",
+        ]))
         for table in tables:
             with self.subTest(table=table):
                 self.assertTrue(
