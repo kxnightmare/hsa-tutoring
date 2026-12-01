@@ -135,6 +135,43 @@ def main():
         db.execute("INSERT INTO parent_students (parent_id, student_id) VALUES (?, ?)", (parent_id, child_id))
         students[child_first] = child_id
 
+    # --- Student profiles (graduation year and optional parent contact) and welcome-step answers ---
+    # Graduation years are counted from the current year, so the seed data never goes stale.
+    this_year = today.year
+    # Each entry: years until graduation, parent contact (first, last, email) or None,
+    # then the welcome-step answers (format, goal, subjects), or None for a student who skipped it so far.
+    student_details = {
+        "Ella": (1, ("Grace", "Brooks", "grace.brooks@example.edu"), ("online", "test_prep", ["SAT Math", "SAT Reading and Writing"])),
+        "Noah": (2, None, ("either", "class_help", ["Chemistry"])),
+        "Zoe": (1, ("Rosa", "Martinez", "rosa.martinez@example.edu"), ("in_person", "test_prep", ["ACT Prep"])),
+        "Liam": (3, None, None),
+        "Maya": (2, None, ("online", "getting_ahead", ["Calculus", "Physics"])),
+        "Ethan": (4, None, ("online", "class_help", ["Algebra"])),
+        "Ava": (1, None, ("either", "other", ["Essay Writing"])),
+        "Lucas": (3, None, ("online", "class_help", ["Spanish"])),
+        # The Rivera siblings: a middle schooler and a kindergartner (13 years out, the far end of the range).
+        "Sofia": (6, None, ("online", "class_help", ["Algebra", "Spanish"])),
+        "Diego": (13, None, ("in_person", "getting_ahead", ["Essay Writing"])),
+    }
+    for first, (years_left, parent, intake) in student_details.items():
+        parent_first, parent_last, parent_email = parent or (None, None, None)
+        db.execute(
+            "INSERT INTO student_profiles (user_id, graduation_year, parent_first_name, parent_last_name, parent_email) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (students[first], this_year + years_left, parent_first, parent_last, parent_email),
+        )
+        if intake:
+            format_preference, goal, picked = intake
+            db.execute(
+                "INSERT INTO student_intake (student_id, format_preference, goal) VALUES (?, ?, ?)",
+                (students[first], format_preference, goal),
+            )
+            for name in picked:
+                db.execute(
+                    "INSERT INTO student_intake_subjects (student_id, subject_id) VALUES (?, ?)",
+                    (students[first], subjects[name]),
+                )
+
     # --- Packages (prices in cents, lengths in minutes) ---
     packages_data = [
         ("Free Consultation", "A short intro call to find the right tutor.", 15, 0, ["Avery", "Jordan", "Priya", "Mateo", "Sam", "Riley"]),
@@ -243,9 +280,10 @@ def main():
 
     # --- Summary, printed so it is clear the seed worked ---
     for table in ["users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
-                  "packages", "package_tutors", "purchases", "sessions", "reviews", "parent_students"]:
+                  "packages", "package_tutors", "purchases", "sessions", "reviews", "parent_students",
+                  "student_profiles", "student_intake", "student_intake_subjects"]:
         count = db.query(f"SELECT count(*) AS n FROM {table}", one=True)["n"]  # table names come from the list above, never from user input
-        print(f"{table:20} {count}")
+        print(f"{table:24} {count}")
 
 
 # Run main() only when this file is run directly (not when a test imports it).

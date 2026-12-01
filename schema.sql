@@ -21,6 +21,9 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS student_intake_subjects;
+DROP TABLE IF EXISTS student_intake;
+DROP TABLE IF EXISTS student_profiles;
 DROP TABLE IF EXISTS parent_students;
 DROP TABLE IF EXISTS reviews;
 DROP TABLE IF EXISTS sessions;
@@ -239,6 +242,101 @@ FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
 BEGIN
     UPDATE parent_students SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
     WHERE parent_id = NEW.parent_id AND student_id = NEW.student_id;
+END;
+
+
+-- ============================================================
+-- student_profiles: details that only students have, collected at sign-up (milestone 4).
+-- One row per student. It points back to that student's row in users, the same way tutor_profiles does.
+-- Login details stay in users. Nothing here is ever shown on a public page.
+-- ============================================================
+
+CREATE TABLE student_profiles (
+    -- user_id is both the primary key (one profile per student) and a foreign key to users.id.
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE RESTRICT,
+
+    -- graduation_year: the year the student finishes high school, like 2031.
+    -- The sign-up form only offers this year up to 13 years ahead (a kindergartner starting in the fall
+    -- graduates 13 years later), and that range moves forward on its own every year.
+    -- The database rule is deliberately wider (2000 to 2100): it is a safety net against nonsense like 20031,
+    -- not the real range. A fixed narrow range here would start refusing real kindergartners in a few years.
+    -- typeof(...) = 'integer' refuses text like '2031' or decimals like 2031.5.
+    graduation_year INTEGER NOT NULL CHECK (typeof(graduation_year) = 'integer' AND graduation_year BETWEEN 2000 AND 2100),
+
+    -- A parent or guardian, for a student who signed up on their own and chose to list one.
+    -- All three are optional. A child added by a parent leaves these empty, because the parent's own
+    -- account (linked through parent_students) already holds that information.
+    -- Same rules as names in users: no extra spaces, no tabs or line breaks, no hidden null byte,
+    -- 100 characters at most, and no leading = + @ (CSV injection in admin exports).
+    parent_first_name TEXT CHECK (
+        parent_first_name IS NULL
+        OR (parent_first_name = trim(parent_first_name) AND length(parent_first_name) BETWEEN 1 AND 100 AND instr(parent_first_name, char(0)) = 0
+            AND NOT (parent_first_name GLOB '*[' || char(9, 10, 13) || ']*') AND substr(parent_first_name, 1, 1) NOT IN ('=', '+', '@'))
+    ),
+    parent_last_name TEXT CHECK (
+        parent_last_name IS NULL
+        OR (parent_last_name = trim(parent_last_name) AND length(parent_last_name) BETWEEN 1 AND 100 AND instr(parent_last_name, char(0)) = 0
+            AND NOT (parent_last_name GLOB '*[' || char(9, 10, 13) || ']*') AND substr(parent_last_name, 1, 1) NOT IN ('=', '+', '@'))
+    ),
+
+    -- parent_email: same shape rules as users.email. Python lowercases it first with auth.normalize_email.
+    -- It is NOT a login and NOT unique: two siblings who sign up on their own can list the same parent.
+    parent_email TEXT COLLATE NOCASE CHECK (
+        parent_email IS NULL
+        OR (parent_email LIKE '_%@_%._%' AND instr(parent_email, ' ') = 0 AND length(parent_email) <= 254
+            AND instr(parent_email, char(0)) = 0 AND NOT (parent_email GLOB '*[' || char(9, 10, 13) || ']*'))
+    ),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- A listed parent is all or nothing: first name, last name, and email together, or none of them.
+    -- Half a contact (an email with no name, or a first name only) is not useful to HSA staff.
+    -- (x IS NULL) gives 1 or 0, so the three must all be 1 (none listed) or all be 0 (all listed).
+    CHECK ((parent_first_name IS NULL) = (parent_last_name IS NULL)
+       AND (parent_first_name IS NULL) = (parent_email IS NULL))
+);
+
+-- Only accounts whose role is 'student' may have a student profile (insert and edit, like tutor_profiles).
+CREATE TRIGGER student_profiles_only_students_insert
+BEFORE INSERT ON student_profiles
+FOR EACH ROW WHEN (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'student'
+BEGIN
+    SELECT RAISE(ABORT, 'Only users with role student can have a student profile.');
+END;
+
+CREATE TRIGGER student_profiles_only_students_update
+BEFORE UPDATE OF user_id ON student_profiles
+FOR EACH ROW WHEN (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'student'
+BEGIN
+    SELECT RAISE(ABORT, 'Only users with role student can have a student profile.');
+END;
+
+-- A student who has a profile must stay a student, otherwise a tutor or admin would end up with
+-- a graduation year and onboarding answers.
+CREATE TRIGGER users_keep_student_role
+BEFORE UPDATE OF role ON users
+FOR EACH ROW WHEN OLD.role = 'student' AND NEW.role <> 'student'
+    AND EXISTS (SELECT 1 FROM student_profiles WHERE user_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'This user has a student profile, so their role must stay student.');
+END;
+
+CREATE TRIGGER student_profiles_no_delete
+BEFORE DELETE ON student_profiles
+BEGIN
+    SELECT RAISE(ABORT, 'Student profiles are never deleted. Set the user status to deactivated instead.');
+END;
+
+CREATE TRIGGER student_profiles_touch_updated_at
+AFTER UPDATE ON student_profiles
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE student_profiles SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = NEW.user_id;
 END;
 
 
@@ -900,4 +998,107 @@ AFTER UPDATE ON reviews
 FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
 BEGIN
     UPDATE reviews SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
+END;
+
+
+-- ============================================================
+-- student_intake: the answers to the short multiple-choice welcome step after sign-up (milestone 4).
+-- One row per student. A student can redo the welcome step later, which updates this row.
+-- These answers are saved so a later feature can suggest matching tutors.
+-- ============================================================
+
+CREATE TABLE student_intake (
+    -- Points at student_profiles (not users), so only a student who finished sign-up can have answers.
+    student_id INTEGER PRIMARY KEY REFERENCES student_profiles(user_id) ON DELETE RESTRICT,
+
+    -- "Online, in person, or either?" Stored as short fixed codes; the page shows friendly labels.
+    format_preference TEXT NOT NULL CHECK (format_preference IN ('online', 'in_person', 'either')),
+
+    -- "What is the main goal?" test prep / help with a class / getting ahead / other.
+    goal TEXT NOT NULL CHECK (goal IN ('test_prep', 'class_help', 'getting_ahead', 'other')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+CREATE TRIGGER student_intake_no_delete
+BEFORE DELETE ON student_intake
+BEGIN
+    SELECT RAISE(ABORT, 'Intake answers are never deleted. Update them instead.');
+END;
+
+CREATE TRIGGER student_intake_touch_updated_at
+AFTER UPDATE ON student_intake
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE student_intake SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE student_id = NEW.student_id;
+END;
+
+
+-- ============================================================
+-- student_intake_subjects: which subjects a student picked in the welcome step.
+-- A student can pick several, so this is a link table, the same shape as tutor_subjects.
+-- ============================================================
+
+CREATE TABLE student_intake_subjects (
+    -- The student. Points at student_intake, so subjects can only be saved alongside the other answers.
+    student_id INTEGER NOT NULL REFERENCES student_intake(student_id),
+
+    -- The subject. Points at subjects.
+    subject_id INTEGER NOT NULL REFERENCES subjects(id),
+
+    -- 'active' while picked, 'removed' if the student unpicks it when redoing the welcome step. Never deleted.
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- The same student + subject pair can only appear once.
+    PRIMARY KEY (student_id, subject_id)
+);
+
+-- A retired subject (like Latin in the seed data) cannot be newly picked, or picked again after being removed.
+CREATE TRIGGER student_intake_subjects_active_subject_insert
+BEFORE INSERT ON student_intake_subjects
+FOR EACH ROW WHEN (SELECT status FROM subjects WHERE id = NEW.subject_id) IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'Students can only pick active subjects.');
+END;
+
+CREATE TRIGGER student_intake_subjects_active_subject_repick
+BEFORE UPDATE OF status ON student_intake_subjects
+FOR EACH ROW WHEN OLD.status = 'removed' AND NEW.status = 'active'
+    AND (SELECT status FROM subjects WHERE id = NEW.subject_id) IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'Students can only pick active subjects.');
+END;
+
+-- A pick cannot be moved to a different student or subject. Remove it and add a new one instead.
+CREATE TRIGGER student_intake_subjects_pick_is_fixed
+BEFORE UPDATE OF student_id, subject_id ON student_intake_subjects
+FOR EACH ROW WHEN NEW.student_id IS NOT OLD.student_id OR NEW.subject_id IS NOT OLD.subject_id
+BEGIN
+    SELECT RAISE(ABORT, 'A subject pick cannot be moved. Set status to removed and add a new one.');
+END;
+
+CREATE TRIGGER student_intake_subjects_no_delete
+BEFORE DELETE ON student_intake_subjects
+BEGIN
+    SELECT RAISE(ABORT, 'Subject picks are never deleted. Set status to removed instead.');
+END;
+
+CREATE TRIGGER student_intake_subjects_touch_updated_at
+AFTER UPDATE ON student_intake_subjects
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE student_intake_subjects SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE student_id = NEW.student_id AND subject_id = NEW.subject_id;
 END;
