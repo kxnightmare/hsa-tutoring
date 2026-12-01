@@ -165,3 +165,25 @@ body {
     font-size: 0.85rem;
     color: #555;
 }
+
+/* ---------- Tutor profile page (/tutors/<id>) ---------- */
+
+/* Photo on the left, name and details on the right, lined up at the top. */
+.profile-header {
+    display: flex;
+    gap: 1.5rem;
+    align-items: flex-start;
+    margin-bottom: 1.5rem;
+}
+
+/* A bigger version of the directory avatar for the profile page. */
+.avatar-large {
+    width: 120px;
+    height: 120px;
+    font-size: 3rem;
+}
+
+/* Keep the line breaks the tutor typed in their bio, without turning the text into HTML. */
+.bio {
+    white-space: pre-line;
+}

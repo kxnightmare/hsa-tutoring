@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 
 # Flask is the web framework. render_template turns a Jinja HTML template into a finished page.
 # request holds everything about the current visit, including the ?key=value part of the URL (request.args).
-from flask import Flask, render_template, request
+from flask import Flask, abort, render_template, request
 
 # db is the project's own file, db.py: the one place the website opens the database.
 import db
@@ -87,6 +87,8 @@ DIRECTORY_SELECT = """
         substr(users.last_name, 1, 1) AS last_initial,
         tutor_profiles.display_name,
         tutor_profiles.headline,
+        -- bio is only shown on the profile page. The directory template ignores it.
+        tutor_profiles.bio,
         tutor_profiles.photo_url,
         tutor_profiles.offers_online,
         tutor_profiles.offers_in_person,
@@ -282,6 +284,20 @@ def escape_like(text):
 
 
 # When someone visits /tutors (with or without ?subject=...&format=...), run tutors().
+# The rules that make a tutor public. A tutor is public only if:
+#   - their account is active (not inactive or deactivated),
+#   - an admin approved them (not pending or rejected),
+#   - and they are searchable (the admin CRM's "Hide from search" switch is off).
+# Both the directory (/tutors) and the profile page (/tutors/<id>) use this ONE list.
+# Keeping the rules in one place means a hidden tutor can never be hidden from the directory
+# but still reachable by typing their profile URL.
+PUBLIC_TUTOR_CONDITIONS = [
+    "users.status = 'active'",
+    "tutor_profiles.approval_status = 'approved'",
+    "tutor_profiles.searchable = 1",
+]
+
+
 @app.route("/tutors")
 def tutors():
     # Active subjects for the dropdown, sorted A to Z. Retired subjects are not offered as a choice.
@@ -314,15 +330,9 @@ def tutors():
 
     # --- Build the WHERE part from fixed SQL snippets. ---
 
-    # These three conditions always apply. A tutor is public only if:
-    #   - their account is active (not inactive or deactivated),
-    #   - an admin approved them (not pending or rejected),
-    #   - and they are searchable (the admin CRM's "Hide from search" switch is off).
-    conditions = [
-        "users.status = 'active'",
-        "tutor_profiles.approval_status = 'approved'",
-        "tutor_profiles.searchable = 1",
-    ]
+    # Start from the always-on public rules. list() makes a copy, so appending filters below
+    # never changes the shared PUBLIC_TUTOR_CONDITIONS list itself.
+    conditions = list(PUBLIC_TUTOR_CONDITIONS)
     # params holds the visitor's values, in the same order as the ? marks in the conditions.
     params = []
 
@@ -364,3 +374,33 @@ def tutors():
         sort_options=SORT_OPTIONS,
         sort_choice=sort_choice,
     )
+
+
+# The biggest whole number SQLite can store.
+SQLITE_MAX_INTEGER = 2**63 - 1
+
+
+# One tutor's public profile page, like /tutors/4.
+# <int:tutor_id> is a slot in the URL: Flask puts the number into tutor_id.
+# "int:" means only whole numbers match, so /tutors/banana is a 404 before this code even runs.
+@app.route("/tutors/<int:tutor_id>")
+def tutor_profile(tutor_id):
+    # SQLite cannot store whole numbers above 2**63 - 1 (about 9.2 quintillion). A bigger number
+    # from the URL would crash the query with an OverflowError (a 500 server error). No real id can
+    # be that big, so treat it like any other missing tutor.
+    if tutor_id > SQLITE_MAX_INTEGER:
+        abort(404)
+
+    # The same query as the directory, with the same public rules, plus "this one tutor".
+    # tutor_id comes from the URL, so it goes in through a ? placeholder, never pasted into the SQL.
+    conditions = list(PUBLIC_TUTOR_CONDITIONS) + ["users.id = ?"]
+    sql = DIRECTORY_SELECT + " WHERE " + " AND ".join(conditions) + DIRECTORY_GROUP
+    rows = db.query(sql, [tutor_id])
+
+    # No row means the tutor does not exist OR is not public (pending, hidden, deactivated).
+    # Both cases get the exact same 404 page, so a visitor guessing numbers cannot tell
+    # a hidden tutor apart from an id that was never used.
+    if not rows:
+        abort(404)
+
+    return render_template("profile.html", tutor=rows[0])
