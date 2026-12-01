@@ -287,3 +287,93 @@ body {
 .card-link:focus {
     text-decoration: underline;
 }
+
+
+/* ---------- Accounts and login (milestone 4) ---------- */
+
+/* The nav bar lines up its items in a row, so the account area can sit on the far right. */
+.nav {
+    display: flex;
+    align-items: center;
+}
+
+/* The account area (greeting and Log out, or Log in). margin-left: auto pushes it to the right edge. */
+.nav-account {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    color: white;
+}
+
+/* The logout form sits inline in the nav instead of starting a new line. */
+.nav-form {
+    display: inline;
+    margin: 0;
+}
+
+/* The Log out button, styled to look like the other nav links (it is a button only for safety). */
+.nav-button {
+    font: inherit;
+    color: white;
+    background: none;
+    border: 1px solid rgba(255, 255, 255, 0.6);
+    border-radius: 4px;
+    padding: 0.2rem 0.6rem;
+    cursor: pointer;
+}
+
+.nav-button:hover {
+    background: rgba(255, 255, 255, 0.15);
+}
+
+/* The nav-link rule above adds a left margin. Inside the account area the gap handles spacing instead. */
+.nav-account .nav-link {
+    margin-left: 0;
+}
+
+/* Login and sign-up forms: one column of labels and boxes, not too wide to read comfortably. */
+.auth-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    max-width: 360px;
+}
+
+.auth-form input[type="email"],
+.auth-form input[type="password"],
+.auth-form input[type="text"] {
+    font: inherit;
+    padding: 0.5rem;
+    margin-bottom: 0.6rem;
+}
+
+/* The "Keep me signed in" line: the checkbox and its text side by side. */
+.auth-form .checkbox {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-bottom: 0.6rem;
+}
+
+/* The main button in HSA crimson, matching the filter bar's button. */
+.auth-form button {
+    font: inherit;
+    background: #a51c30;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    padding: 0.55rem 1rem;
+    cursor: pointer;
+    align-self: flex-start;
+}
+
+/* The error box: crimson text on a pale pink background, so it stands out. */
+.form-error {
+    color: #8a1426;
+    background: #fbeaec;
+    border: 1px solid #f1c3ca;
+    border-radius: 6px;
+    padding: 0.6rem 0.8rem;
+    max-width: 360px;
+}

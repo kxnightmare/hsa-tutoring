@@ -4,6 +4,9 @@
 # os reads environment variables (settings that live outside the code, like the secret key).
 import os
 
+# secrets makes truly random values (used once below for a throwaway password).
+import secrets
+
 # datetime and timezone read the UTC times stored in the database.
 from datetime import datetime, timedelta, timezone
 
@@ -14,11 +17,27 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 # Flask is the web framework. render_template turns a Jinja HTML template into a finished page.
-# request holds everything about the current visit, including the ?key=value part of the URL (request.args).
-from flask import Flask, abort, render_template, request
+# request holds everything about the current visit, including the ?key=value part of the URL (request.args)
+# and submitted form fields (request.form).
+# session is the signed login cookie. g is a per-request scratch pad (g.user holds who is logged in).
+# redirect sends the browser to another page, and url_for builds that page's address from its function name.
+from flask import Flask, abort, g, redirect, render_template, request, session, url_for
+
+# werkzeug comes with Flask. check_password_hash scrambles a typed password the same way the stored hash
+# was made and compares the two. generate_password_hash makes a hash (used once below for timing).
+from werkzeug.security import check_password_hash, generate_password_hash
+
+# CSRFProtect (from Flask-WTF) checks a secret token on every form submission.
+# CSRF ("cross-site request forgery") is when another website tricks a logged-in visitor's browser
+# into submitting a form here. The browser sends the login cookie automatically, so without a token
+# the site could not tell a real click from a forged one.
+from flask_wtf.csrf import CSRFError, CSRFProtect
 
 # db is the project's own file, db.py: the one place the website opens the database.
 import db
+
+# auth.py holds the account rules: one standard form for emails, and the check for safe "next" addresses.
+from auth import is_safe_next, normalize_email
 
 # Read .env now, before anything below tries to use SECRET_KEY.
 load_dotenv()
@@ -44,6 +63,28 @@ app.config["DATABASE"] = os.environ.get(
 
 # Hook db.py into the app: closes the database after each request and adds the "flask init-db" command.
 db.init_app(app)
+
+# Turn on CSRF protection for the whole site. From now on, every POST, PUT, PATCH, or DELETE request
+# must carry a valid csrf_token, or Flask answers 400 Bad Request before the route even runs.
+# GET requests (like the /tutors search form) are not checked, because GET pages must never change data.
+# Forms add the token with one hidden field: <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+csrf = CSRFProtect(app)
+
+# --- Login cookie settings ---
+# HttpOnly: page scripts cannot read the login cookie, so an injected script cannot steal it. (Flask's default,
+# written out so it is never switched off by accident.)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+
+# SameSite=Lax: the browser does not send the login cookie along with forms submitted from OTHER websites.
+# This is a second layer of protection against CSRF, on top of the tokens.
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+# Secure: the cookie only travels over https (encrypted). The laptop runs plain http, where a Secure cookie
+# would never be sent back and login would silently fail, so this is switched on from .env on a real server.
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE") == "1"
+
+# How long "Keep me signed in" lasts. Without that box ticked, the login ends when the browser closes.
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
 
 # A "route" connects a URL to a Python function.
@@ -502,3 +543,196 @@ def tutor_profile(tutor_id):
         open_days=group_slots_by_day(slot_rows),
         availability_days=AVAILABILITY_DAYS,
     )
+
+
+# ============================================================
+# Accounts and login (milestone 4)
+# ============================================================
+
+# Rate limiting: after MAX_FAILED_LOGINS wrong tries for one email within LOCKOUT_MINUTES,
+# the login page stops checking passwords for that email until the oldest failure is old enough.
+MAX_FAILED_LOGINS = 5
+LOCKOUT_MINUTES = 15
+
+# One message for every kind of failed login: unknown email, wrong password, or a deactivated account.
+# A more specific message ("no account with that email") would let anyone test which emails are customers.
+LOGIN_ERROR = "Email or password is incorrect."
+LOCKOUT_ERROR = f"Too many attempts. Try again in {LOCKOUT_MINUTES} minutes."
+MISSING_FIELDS_ERROR = "Enter an email and a password."
+
+# Passwords longer than this are refused without hashing. Hashing is slow on purpose, so hashing a
+# huge "password" (megabytes of text) over and over could tie up the server.
+MAX_PASSWORD_LENGTH = 1000
+
+# The longest an email can be (the same limit as the users table).
+MAX_EMAIL_LENGTH = 254
+
+# Statuses that can log in. 'inactive' means taking a break, so those accounts can still sign in and look
+# around. 'deactivated' is the real block.
+LOGIN_STATUSES = ("active", "inactive")
+
+# A hash of a random password nobody knows. When the email has no account, the typed password is still
+# checked against this, so the page takes the same time to answer either way. Without it, a fast answer
+# would give away "this email has no account", even with the same error message.
+DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(32))
+
+# The failed-login count for one email since a cutoff time (uses the failed_logins_by_email_and_time index).
+RECENT_FAILURES_SQL = "SELECT count(*) AS n FROM failed_logins WHERE email = ? AND created_at > ?"
+
+
+@app.before_request
+def load_logged_in_user():
+    """Before every request, look up who is logged in and put them on g.user (or None)."""
+    # Start every request as "nobody", then fill it in only if everything checks out.
+    g.user = None
+
+    # The signed cookie only ever holds the user id. Flask has already checked the signature,
+    # so an edited cookie arrives here as an empty session.
+    user_id = session.get("user_id")
+    if user_id is None:
+        return
+
+    # A real id is always a whole number that fits in SQLite. Anything else (text, a list, a number too
+    # big for SQLite) could only come from a forged cookie, and would crash the query below, so it is thrown away.
+    # type(...) is int also refuses True and False, which Python otherwise treats as 1 and 0.
+    if type(user_id) is not int or not 1 <= user_id <= SQLITE_MAX_INTEGER:
+        session.clear()
+        return
+
+    # Look the account up fresh on EVERY request, instead of trusting details saved in the cookie.
+    # So a deactivated account is logged out on its very next click, not when the cookie expires.
+    # "email IS NOT NULL" makes sure a child with no login of their own can never be a logged-in user.
+    user = db.query(
+        "SELECT id, role, first_name FROM users WHERE id = ? AND status IN (?, ?) AND email IS NOT NULL",
+        (user_id, *LOGIN_STATUSES),
+        one=True,
+    )
+
+    if user is None:
+        # The account is gone, deactivated, or the id is junk: throw the whole cookie away.
+        session.clear()
+        return
+
+    g.user = user
+
+
+def landing_page(user):
+    """Where someone goes right after logging in, when no safe "next" page was given."""
+    # Students and parents are here to find a tutor. Tutors and admins go home until their own
+    # pages exist (milestones 7 and 8).
+    if user["role"] in ("student", "parent"):
+        return url_for("tutors")
+    return url_for("index")
+
+
+def render_login(error=None, email="", next_url="", status=200):
+    """Show the login page, optionally with an error, keeping the typed email (never the password)."""
+    return render_template("login.html", error=error, email=email, next_url=next_url), status
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    # The page this person was trying to reach, if any. It is only ever used after passing is_safe_next.
+    # On GET it comes from the URL (?next=...). On POST it rides along in a hidden form field.
+    next_url = request.values.get("next", "")
+    if not is_safe_next(next_url):
+        next_url = ""
+
+    # Already logged in: nothing to do here.
+    if g.user:
+        return redirect(next_url or landing_page(g.user))
+
+    # GET: just show the empty form.
+    if request.method == "GET":
+        return render_login(next_url=next_url)
+
+    # --- POST: someone submitted the form. (CSRFProtect already checked the token before this line.) ---
+    # .get(..., "") gives an empty string instead of crashing if a field is missing entirely.
+    email = normalize_email(request.form.get("email", ""))
+    password = request.form.get("password", "")
+
+    # A checkbox only appears in the form data when it is ticked.
+    remember = request.form.get("remember") == "on"
+
+    # Both fields are required. Nothing is recorded as a failure: this is a typo, not a guess.
+    if not email or not password:
+        return render_login(MISSING_FIELDS_ERROR, email, next_url, 400)
+
+    # Input no real account could ever have (too long, or hidden control characters) gets the normal
+    # error straight away. It is not recorded, because failed_logins refuses such values on purpose.
+    if (
+        len(email) > MAX_EMAIL_LENGTH
+        or len(password) > MAX_PASSWORD_LENGTH
+        or any(ord(character) < 32 for character in email)
+    ):
+        return render_login(LOGIN_ERROR, "", next_url, 401)
+
+    # Rate limiting: count this email's failures in the last LOCKOUT_MINUTES.
+    # The cutoff time is worked out in Python with utc_now(), so tests can move the clock.
+    cutoff = (utc_now() - timedelta(minutes=LOCKOUT_MINUTES)).strftime(UTC_FORMAT)
+    recent_failures = db.query(RECENT_FAILURES_SQL, (email, cutoff), one=True)["n"]
+    if recent_failures >= MAX_FAILED_LOGINS:
+        # Locked: the password is not even checked, so guessing gets nowhere. Nothing new is recorded,
+        # so the lock ends LOCKOUT_MINUTES after the failures, instead of being stretched by every try.
+        # This happens the same way for emails with and without an account, so it reveals nothing.
+        # 429 is the standard "Too Many Requests" status.
+        return render_login(LOCKOUT_ERROR, email, next_url, 429)
+
+    # Find the account. Only the columns needed here are selected.
+    # Children with no login have an empty (NULL) email, and NULL never equals anything, so they never match.
+    user = db.query(
+        "SELECT id, role, password_hash, status FROM users WHERE email = ?",
+        (email,),
+        one=True,
+    )
+
+    # Check the password. With no account, check against the dummy hash anyway, so the answer
+    # takes the same time and timing cannot reveal whether the email exists.
+    stored_hash = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+    password_matches = check_password_hash(stored_hash, password)
+
+    # Success needs all three: a real account, the right password, and a status that may log in.
+    if not (user and password_matches and user["status"] in LOGIN_STATUSES):
+        # Record the failure, then show the one shared error message.
+        # The time comes from utc_now() (not the database's clock) so the lockout count above and this
+        # record always agree, and tests can move the clock.
+        now_text = utc_now().strftime(UTC_FORMAT)
+        db.execute(
+            "INSERT INTO failed_logins (email, created_at, updated_at) VALUES (?, ?, ?)",
+            (email, now_text, now_text),
+        )
+        return render_login(LOGIN_ERROR, email, next_url, 401)
+
+    # --- Logged in ---
+    # Wipe whatever was in the session first. If an attacker planted a session in this browser
+    # before login ("session fixation"), it does not survive into the logged-in session.
+    session.clear()
+    session["user_id"] = user["id"]
+
+    # permanent = True keeps the cookie for PERMANENT_SESSION_LIFETIME (30 days).
+    # permanent = False makes it a "browser session" cookie that disappears when the browser closes.
+    session.permanent = remember
+
+    # Record the login time for the admin CRM's "last login" column.
+    db.execute("UPDATE users SET last_login = ? WHERE id = ?", (utc_now().strftime(UTC_FORMAT), user["id"]))
+
+    # Back to the page they were trying to reach (already checked as safe), or the normal landing page.
+    return redirect(next_url or landing_page(user))
+
+
+# A form submitted with a missing, wrong, or expired CSRF token. Tokens expire after an hour, so a login
+# page left open too long ends up here. The request is still refused (400), but with a friendly page
+# instead of a bare "Bad Request". error.description is not shown, so no internal detail reaches the page.
+@app.errorhandler(CSRFError)
+def form_expired(error):
+    return render_template("form_expired.html"), 400
+
+
+# Logout only accepts POST (a button in a small form), never a plain link. A link could be triggered by
+# a hidden image on another website and log people out without them clicking anything.
+# Being a POST also means CSRFProtect checks its token.
+@app.route("/logout", methods=["POST"])
+def logout():
+    # Throw away everything in the login cookie.
+    session.clear()
+    return redirect(url_for("index"))

@@ -12,8 +12,8 @@ import unittest
 # pathlib finds schema.sql no matter which folder the tests are run from.
 from pathlib import Path
 
-# The function under test.
-from auth import normalize_email
+# The functions under test.
+from auth import is_safe_next, normalize_email
 
 # schema.sql lives one folder up from this file (tests/ -> project folder).
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema.sql"
@@ -107,6 +107,52 @@ class TestNormalizedEmailsInTheDatabase(unittest.TestCase):
         self.insert("maya@x.edu")
         with self.assertRaises(sqlite3.IntegrityError):
             self.insert("  MAYA@x.edu ")
+
+
+
+class TestIsSafeNext(unittest.TestCase):
+    """is_safe_next must only allow pages on this site, so login cannot be used to send people to a fake site."""
+
+    def test_pages_on_this_site_are_safe(self):
+        for url in ["/", "/tutors", "/tutors/2", "/tutors?subject=3&format=online", "/tutors/2#reviews", "/%2F%2Fevil.example"]:
+            with self.subTest(url=url):
+                self.assertTrue(is_safe_next(url))
+
+    def test_other_sites_are_refused(self):
+        for url in [
+            "https://evil.example", "http://evil.example/tutors", "HTTPS://EVIL.EXAMPLE",
+            "//evil.example", "///evil.example", "//evil.example/tutors",
+            "http:/evil.example", "https:evil.example",
+        ]:
+            with self.subTest(url=url):
+                self.assertFalse(is_safe_next(url))
+
+    def test_backslash_tricks_are_refused(self):
+        # Browsers treat a backslash like a forward slash, so these act like "//evil.example".
+        for url in ["/\\evil.example", "\\\\evil.example", "/\\/evil.example", "/tutors\\..\\x"]:
+            with self.subTest(url=url):
+                self.assertFalse(is_safe_next(url))
+
+    def test_hidden_characters_are_refused(self):
+        # Browsers strip tabs and line breaks, which can turn "/<tab>/evil.example" into "//evil.example".
+        for url in ["/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "/tutors\x00", "/\x7f/x", " /tutors"]:
+            with self.subTest(url=repr(url)):
+                self.assertFalse(is_safe_next(url))
+
+    def test_script_and_data_addresses_are_refused(self):
+        for url in ["javascript:alert(1)", "JaVaScRiPt:alert(1)", "data:text/html,hi", "mailto:a@x.edu"]:
+            with self.subTest(url=url):
+                self.assertFalse(is_safe_next(url))
+
+    def test_relative_paths_without_a_leading_slash_are_refused(self):
+        for url in ["tutors", "evil.example", "./tutors", "../tutors"]:
+            with self.subTest(url=url):
+                self.assertFalse(is_safe_next(url))
+
+    def test_empty_and_non_text_values_are_refused(self):
+        for url in ["", None, 0, ["/tutors"], b"/tutors"]:
+            with self.subTest(url=repr(url)):
+                self.assertFalse(is_safe_next(url))
 
 
 if __name__ == "__main__":
