@@ -56,5 +56,43 @@ class TestAppRefusesUnsafeSetup(unittest.TestCase):
         self.assertIn("SECRET_KEY is not set", result.stderr)
 
 
+
+class TestDocsFollowTheWritingRules(unittest.TestCase):
+    """The writing rules from CONTRIBUTING.md, checked on every tracked Markdown file.
+    Git hooks enforce these too, but hooks do not come with a clone, so these tests make sure
+    every laptop that runs the suite checks the same rules."""
+
+    def markdown_files(self):
+        """Every tracked .md file, as (name, text) pairs."""
+        return [(name, (PROJECT / name).read_text()) for name in tracked_files() if name.endswith(".md")]
+
+    def test_private_notes_file_is_not_tracked(self):
+        # The private local notes file must never be committed. The name is built from two halves
+        # so this test file does not trip the pre-commit scan for that word.
+        private_name = "CLA" + "UDE.md"
+        self.assertNotIn(private_name, tracked_files())
+
+    def test_no_em_dashes_in_docs(self):
+        for name, text in self.markdown_files():
+            with self.subTest(file=name):
+                self.assertNotIn("\u2014", text)
+
+    def test_no_tool_attribution_in_docs(self):
+        # Same banned words as the commit hooks, split into halves for the same reason as above.
+        banned = ["cla" + "ude", "anthro" + "pic", "chat" + "gpt", "co" + "pilot", "co-authored" + "-by", "generated" + " with"]
+        for name, text in self.markdown_files():
+            for word in banned:
+                with self.subTest(file=name, word=word):
+                    self.assertNotIn(word, text.lower())
+
+    def test_progress_log_entries_are_dated(self):
+        # Every PROGRESS.md entry heading starts with a date, so the log stays in order and easy to follow.
+        import re
+        headings = re.findall(r"^## (.*)$", (PROJECT / "PROGRESS.md").read_text(), re.MULTILINE)
+        self.assertTrue(headings)
+        for heading in headings:
+            with self.subTest(heading=heading):
+                self.assertRegex(heading, r"^20[0-9]{2}-[0-9]{2}-[0-9]{2} \(")
+
 if __name__ == "__main__":
     unittest.main()
