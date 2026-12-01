@@ -377,3 +377,25 @@ body {
     padding: 0.6rem 0.8rem;
     max-width: 360px;
 }
+
+/* The account page's details: labels in bold gray, each value on the line below its label. */
+.account-details dt {
+    font-weight: bold;
+    color: #555;
+    margin-top: 0.75rem;
+}
+
+.account-details dd {
+    margin: 0.15rem 0 0 0;
+}
+
+/* A parent's list of children: no bullets, a little space between names. */
+.child-list {
+    list-style: none;
+    padding: 0;
+}
+
+.child-list li {
+    padding: 0.4rem 0;
+    border-bottom: 1px solid #eee;
+}

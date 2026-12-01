@@ -31,6 +31,7 @@
         <span class="nav-account">
             {% if g.user %}
                 <span class="nav-greeting">Hi, {{ g.user.first_name }}</span>
+                <a class="nav-link" href="{{ url_for('account') }}">Account</a>
                 {# Logout is a POST form with a CSRF token, not a link (see logout() in app.py for why). #}
                 <form class="nav-form" method="post" action="{{ url_for('logout') }}">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

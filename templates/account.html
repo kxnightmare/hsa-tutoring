@@ -1,0 +1,49 @@
+{#
+  account.html shows the logged-in person their own account (milestone 4).
+  It only receives: me (name, email, role), role_label, profile (a student's graduation year),
+  and children (a parent's actively linked children, each already checked with can_act_for).
+  Jinja escapes every value automatically, so nothing typed into a name can run as code.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Account | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Account</h1>
+
+    {# A definition list (dl): each dt is a label and the dd after it is its value. #}
+    <dl class="account-details">
+        <dt>Name</dt>
+        <dd>{{ me.first_name }} {{ me.last_name }}</dd>
+
+        <dt>Email</dt>
+        <dd>{{ me.email }}</dd>
+
+        <dt>Account type</dt>
+        <dd>{{ role_label }}</dd>
+
+        {% if profile %}
+            <dt>Graduation year</dt>
+            <dd>{{ profile.graduation_year }}</dd>
+        {% endif %}
+    </dl>
+
+    {# Only parents get this section. #}
+    {% if me.role == "parent" %}
+        <h2>Children</h2>
+        {% if children %}
+            <ul class="child-list">
+                {% for child in children %}
+                    <li>
+                        {{ child.first_name }} {{ child.last_name }}
+                        {% if child.graduation_year %}
+                            <span class="muted">· Class of {{ child.graduation_year }}</span>
+                        {% endif %}
+                    </li>
+                {% endfor %}
+            </ul>
+        {% else %}
+            <p class="muted">No children added yet.</p>
+        {% endif %}
+    {% endif %}
+{% endblock %}

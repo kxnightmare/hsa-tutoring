@@ -10,6 +10,9 @@ import secrets
 # datetime and timezone read the UTC times stored in the database.
 from datetime import datetime, timedelta, timezone
 
+# wraps keeps a decorated page function's real name, so url_for("account") still finds it after wrapping.
+from functools import wraps
+
 # ZoneInfo knows Boston's time zone rules, including daylight saving time (built into Python).
 from zoneinfo import ZoneInfo
 
@@ -726,6 +729,174 @@ def login():
 @app.errorhandler(CSRFError)
 def form_expired(error):
     return render_template("form_expired.html"), 400
+
+
+# ============================================================
+# Permissions (milestone 4, step 5): who may see which page, and who may act for which student.
+# ============================================================
+
+def login_required(view):
+    """Decorator: only logged-in people may use this page. Everyone else is sent to the login page.
+
+    Usage, under the @app.route line:
+        @app.route("/account")
+        @login_required
+        def account(): ...
+    """
+    # @wraps(view) copies the original function's name onto the wrapper. Without it, every protected
+    # page would be called "wrapped" and Flask would mix them up.
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if g.user is None:
+            # Remember the page (with its ?query) so login can send them back. full_path always ends
+            # in "?" even with no query, so the stray "?" is trimmed. Only a GET page is remembered:
+            # a form submission cannot be "returned to", and the form would be gone anyway.
+            next_url = request.full_path.rstrip("?")
+            if request.method == "GET" and is_safe_next(next_url):
+                return redirect(url_for("login", next=next_url))
+            return redirect(url_for("login"))
+        # Logged in: run the real page.
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def role_required(*roles):
+    """Decorator: only logged-in people with one of these roles may use this page.
+
+    Usage:
+        @app.route("/admin")
+        @role_required("admin")
+        def admin_home(): ...
+
+    Not logged in: sent to log in (same as login_required). Logged in with another role: 403 page.
+    """
+    # A decorator that takes its own arguments ("admin") is one layer deeper: role_required("admin")
+    # first builds the real decorator, which then wraps the page function.
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            if g.user["role"] not in roles:
+                # 403 Forbidden: "logged in, but this page is not for this kind of account".
+                abort(403)
+            return view(*args, **kwargs)
+
+        # login_required goes on the outside, so the "not logged in" case is handled before g.user is read.
+        return login_required(wrapped)
+
+    return decorator
+
+
+# The 403 page. It names no roles and no rules, so it gives nothing away about how the site is set up.
+@app.errorhandler(403)
+def forbidden(error):
+    return render_template("forbidden.html"), 403
+
+
+def can_act_for(student_id):
+    """Return True only if the logged-in person may act for this student (book, cancel, view records).
+
+    Every page that touches one particular student's data must ask this first, and answer 404 if it
+    returns False, so someone changing a number in the address bar learns nothing.
+
+    The rules:
+      - admin:   any student (admins can do everything a student can, from the admin side),
+                 including a deactivated one, so an admin can fix that account.
+      - student: only themselves.
+      - parent:  only children linked to them by an ACTIVE parent_students link.
+      - tutor:   never. Tutors act on their own sessions, which is a separate check (milestone 7).
+      - nobody but an admin acts for a deactivated student.
+    """
+    # Not logged in: no.
+    if g.user is None:
+        return False
+
+    # The id may come from a URL or a form. Only a sensible whole number can be a real student id.
+    # type(...) is int also refuses True/False, which Python otherwise treats as 1 and 0.
+    if type(student_id) is not int or not 1 <= student_id <= SQLITE_MAX_INTEGER:
+        return False
+
+    # The account must exist and must be a student.
+    student = db.query("SELECT id, status FROM users WHERE id = ? AND role = 'student'", (student_id,), one=True)
+    if student is None:
+        return False
+
+    role = g.user["role"]
+
+    if role == "admin":
+        return True
+
+    if student["status"] == "deactivated":
+        return False
+
+    if role == "student":
+        return g.user["id"] == student_id
+
+    if role == "parent":
+        link = db.query(
+            "SELECT 1 FROM parent_students WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+            (g.user["id"], student_id),
+            one=True,
+        )
+        return link is not None
+
+    # Tutors, and any role added later, get no access until a rule is written for them on purpose.
+    return False
+
+
+# Pages for logged-in people show private details. Cache-Control: no-store tells the browser not to keep
+# a copy, so on a shared computer the Back button after logging out cannot bring the page back.
+@app.after_request
+def no_caching_when_logged_in(response):
+    # g.user may not exist if the request failed very early, so getattr gives None in that case.
+    if getattr(g, "user", None) is not None:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# Labels shown on the account page for each role code stored in the database.
+ROLE_LABELS = {"student": "Student", "parent": "Parent or guardian", "tutor": "Tutor", "admin": "Admin"}
+
+
+@app.route("/account")
+@login_required
+def account():
+    # The logged-in person's own details. Only named columns, never the password hash.
+    me = db.query(
+        "SELECT id, role, first_name, last_name, email FROM users WHERE id = ?",
+        (g.user["id"],),
+        one=True,
+    )
+
+    # A student's own graduation year, if a profile exists.
+    profile = None
+    if me["role"] == "student":
+        profile = db.query("SELECT graduation_year FROM student_profiles WHERE user_id = ?", (me["id"],), one=True)
+
+    # A parent's children: only ACTIVE links, oldest link first. Each child also passes can_act_for,
+    # so this list can never show a child the parent is not allowed to act for.
+    children = []
+    if me["role"] == "parent":
+        rows = db.query(
+            """
+            SELECT users.id, users.first_name, users.last_name, student_profiles.graduation_year
+            FROM parent_students
+            JOIN users ON users.id = parent_students.student_id
+            LEFT JOIN student_profiles ON student_profiles.user_id = users.id
+            WHERE parent_students.parent_id = ? AND parent_students.status = 'active'
+            ORDER BY parent_students.created_at, users.id
+            """,
+            (me["id"],),
+        )
+        children = [row for row in rows if can_act_for(row["id"])]
+
+    return render_template(
+        "account.html",
+        me=me,
+        role_label=ROLE_LABELS.get(me["role"], me["role"]),
+        profile=profile,
+        children=children,
+    )
 
 
 # Logout only accepts POST (a button in a small form), never a plain link. A link could be triggered by
