@@ -10,7 +10,7 @@
 # os sets environment variables and builds file paths.
 import os
 
-# re finds the tutor names inside the page's HTML (each card's name sits in an <h2>).
+# re finds the tutor names inside the page's HTML (each card's name sits in an <h2>, inside a link).
 import re
 
 # sqlite3 fills the temporary database with test rows.
@@ -181,8 +181,10 @@ class DirectoryTestCase(unittest.TestCase):
         return response.get_data(as_text=True)
 
     def names(self, query=""):
-        """Return the tutor names shown on the page, in order (each card's name is inside <h2>...</h2>)."""
-        return re.findall(r"<h2>(.*?)</h2>", self.page(query))
+        """Return the tutor names shown on the page, in order. Each card's name is inside <h2>...</h2>,
+        wrapped in a link to the profile, so the link tags are stripped off to leave just the name."""
+        headings = re.findall(r"<h2>(.*?)</h2>", self.page(query))
+        return [re.sub(r"<[^>]+>", "", heading) for heading in headings]
 
     def search(self, text):
         """Return the names shown when searching for text, URL-encoded the way a browser would send it."""

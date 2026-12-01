@@ -1,0 +1,136 @@
+{#
+  profile.html: one tutor's public profile page, at /tutors/<id>.
+  app.py only sends this page tutors who pass PUBLIC_TUTOR_CONDITIONS, and only public columns.
+  Every {{ value }} is escaped by Jinja, so text a tutor typed (like "<script>") shows as plain text.
+#}
+{% extends "layout.html" %}
+
+{#
+  Public name, the same rule as the directory cards: the display name if set, otherwise "First L".
+  Set once at the top so the tab title and the page heading always match.
+#}
+{% set name = tutor.display_name or (tutor.first_name ~ " " ~ tutor.last_initial) %}
+
+{% block title %}{{ name }} | HSA Tutoring{% endblock %}
+
+{% block main %}
+    {# A way back to the full list. #}
+    <p><a href="/tutors">&larr; All tutors</a></p>
+
+    <article class="profile">
+        {# Top section: photo, name, headline, rating, and formats, laid out like a bigger directory card. #}
+        <header class="profile-header">
+            {# Photo if uploaded, otherwise a circle with the first initial (same as the cards). #}
+            {% if tutor.photo_url %}
+                <img class="avatar avatar-large" src="{{ tutor.photo_url }}" alt="Photo of {{ name }}">
+            {% else %}
+                <div class="avatar avatar-large avatar-placeholder" aria-hidden="true">{{ tutor.first_name[0] }}</div>
+            {% endif %}
+
+            <div>
+                <h1>{{ name }}</h1>
+
+                {# Only show the headline if the tutor wrote one. #}
+                {% if tutor.headline %}
+                    <p class="headline">{{ tutor.headline }}</p>
+                {% endif %}
+
+                {# Rating summary. average_rating is NULL (None) when there are no visible reviews yet. #}
+                <p class="rating">
+                    {% if tutor.review_count %}
+                        &#9733; {{ tutor.average_rating }} ({{ tutor.review_count }} review{{ "" if tutor.review_count == 1 else "s" }})
+                    {% else %}
+                        No reviews yet
+                    {% endif %}
+                </p>
+
+                {# offers_online and offers_in_person are 1 (yes) or 0 (no). #}
+                <p class="formats">
+                    {% if tutor.offers_online %}<span class="tag">Online</span>{% endif %}
+                    {% if tutor.offers_in_person %}<span class="tag">In person</span>{% endif %}
+                </p>
+            </div>
+        </header>
+
+        {# Subjects: one piece of text from GROUP_CONCAT, or None if the tutor has no active subjects. #}
+        <section>
+            <h2>Subjects</h2>
+            <p>{{ tutor.subjects or "Subjects coming soon" }}</p>
+        </section>
+
+        {#
+          About: the bio can have line breaks. The "bio" CSS class keeps them (white-space: pre-line)
+          while Jinja still escapes the text. This avoids turning line breaks into <br> tags with |safe,
+          which would also let any HTML a tutor typed run in visitors' browsers.
+        #}
+        <section>
+            <h2>About</h2>
+            {% if tutor.bio %}
+                <p class="bio">{{ tutor.bio }}</p>
+            {% else %}
+                <p>This tutor has not written a bio yet.</p>
+            {% endif %}
+        </section>
+
+        {#
+          Open times: open_days is a list of (day, times) pairs from group_slots_by_day in app.py,
+          already in Boston time and in order. Only open slots are sent, never booked ones.
+          Booking buttons come in milestone 5; for now this only shows when the tutor is free.
+        #}
+        <section>
+            <h2>Open times</h2>
+            <p class="slot-note">Next {{ availability_days }} days, Boston time (ET).</p>
+            {% for day, times in open_days %}
+                <div class="slot-day">
+                    <h3>{{ day }}</h3>
+                    <ul class="slot-list">
+                        {% for time in times %}
+                            <li class="slot">{{ time }}</li>
+                        {% endfor %}
+                    </ul>
+                </div>
+            {% else %}
+                {# Runs only when there are no open times in the window. #}
+                <p>No open times in the next {{ availability_days }} days.</p>
+            {% endfor %}
+        </section>
+
+        {#
+          Reviews: newest first, at most max_reviews of them (set in app.py).
+          Each review is anonymous on purpose: app.py never sends any student details to this page.
+        #}
+        <section>
+            <h2>Reviews</h2>
+            {% for review in reviews %}
+                <div class="review">
+                    {#
+                      Stars: "rating" filled stars then empty stars to make five ("★" * 4 repeats it 4 times).
+                      The star characters are typed directly, so no |safe is needed anywhere on this page.
+                      Screen readers skip the star symbols (aria-hidden) and read the words instead.
+                    #}
+                    <p class="review-meta">
+                        <span class="stars" aria-hidden="true">{{ "★" * review.rating }}{{ "☆" * (5 - review.rating) }}</span>
+                        <span class="visually-hidden">{{ review.rating }} out of 5 stars.</span>
+                        Student &middot; {{ review.created_at|boston_month }}
+                    </p>
+
+                    {#
+                      The comment is the student's own text, so Jinja escapes it like the bio.
+                      A rating with no comment just shows the stars.
+                    #}
+                    {% if review.comment %}
+                        <p class="review-comment">{{ review.comment }}</p>
+                    {% endif %}
+                </div>
+            {% else %}
+                {# Runs only when the list is empty. #}
+                <p>No reviews yet.</p>
+            {% endfor %}
+
+            {# If there are more reviews than shown, say so, so the count at the top still makes sense. #}
+            {% if tutor.review_count > reviews|length %}
+                <p class="review-more">Showing the {{ reviews|length }} most recent of {{ tutor.review_count }} reviews.</p>
+            {% endif %}
+        </section>
+    </article>
+{% endblock %}

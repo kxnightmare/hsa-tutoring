@@ -5,7 +5,7 @@
 import os
 
 # datetime and timezone read the UTC times stored in the database.
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # ZoneInfo knows Boston's time zone rules, including daylight saving time (built into Python).
 from zoneinfo import ZoneInfo
@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 
 # Flask is the web framework. render_template turns a Jinja HTML template into a finished page.
 # request holds everything about the current visit, including the ?key=value part of the URL (request.args).
-from flask import Flask, render_template, request
+from flask import Flask, abort, render_template, request
 
 # db is the project's own file, db.py: the one place the website opens the database.
 import db
@@ -87,6 +87,8 @@ DIRECTORY_SELECT = """
         substr(users.last_name, 1, 1) AS last_initial,
         tutor_profiles.display_name,
         tutor_profiles.headline,
+        -- bio is only shown on the profile page. The directory template ignores it.
+        tutor_profiles.bio,
         tutor_profiles.photo_url,
         tutor_profiles.offers_online,
         tutor_profiles.offers_in_person,
@@ -208,6 +210,15 @@ def boston_time(utc_text):
     hour = local.strftime("%I").lstrip("0")
     return local.strftime(f"%a, %b {local.day}, {hour}:%M %p")
 
+@app.template_filter("boston_month")
+def boston_month(utc_text):
+    """Turn a stored UTC time like '2026-12-01T03:00:00Z' into 'November 2026' in Boston time.
+    Converting first matters at month edges: 3 AM UTC on Dec 1 is still Nov 30 in Boston."""
+    utc_time = datetime.strptime(utc_text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    # %B is the full month name, %Y the four-digit year.
+    return utc_time.astimezone(BOSTON).strftime("%B %Y")
+
+
 # Subject filter. EXISTS (...) is true when the inner query finds at least one row.
 # Here it asks: "does this tutor have an active link to the chosen subject, and is that subject active?"
 # This is used instead of "subjects.id = ?" in WHERE, because that would also hide the tutor's
@@ -282,6 +293,20 @@ def escape_like(text):
 
 
 # When someone visits /tutors (with or without ?subject=...&format=...), run tutors().
+# The rules that make a tutor public. A tutor is public only if:
+#   - their account is active (not inactive or deactivated),
+#   - an admin approved them (not pending or rejected),
+#   - and they are searchable (the admin CRM's "Hide from search" switch is off).
+# Both the directory (/tutors) and the profile page (/tutors/<id>) use this ONE list.
+# Keeping the rules in one place means a hidden tutor can never be hidden from the directory
+# but still reachable by typing their profile URL.
+PUBLIC_TUTOR_CONDITIONS = [
+    "users.status = 'active'",
+    "tutor_profiles.approval_status = 'approved'",
+    "tutor_profiles.searchable = 1",
+]
+
+
 @app.route("/tutors")
 def tutors():
     # Active subjects for the dropdown, sorted A to Z. Retired subjects are not offered as a choice.
@@ -314,15 +339,9 @@ def tutors():
 
     # --- Build the WHERE part from fixed SQL snippets. ---
 
-    # These three conditions always apply. A tutor is public only if:
-    #   - their account is active (not inactive or deactivated),
-    #   - an admin approved them (not pending or rejected),
-    #   - and they are searchable (the admin CRM's "Hide from search" switch is off).
-    conditions = [
-        "users.status = 'active'",
-        "tutor_profiles.approval_status = 'approved'",
-        "tutor_profiles.searchable = 1",
-    ]
+    # Start from the always-on public rules. list() makes a copy, so appending filters below
+    # never changes the shared PUBLIC_TUTOR_CONDITIONS list itself.
+    conditions = list(PUBLIC_TUTOR_CONDITIONS)
     # params holds the visitor's values, in the same order as the ? marks in the conditions.
     params = []
 
@@ -363,4 +382,123 @@ def tutors():
         max_search_length=MAX_SEARCH_LENGTH,
         sort_options=SORT_OPTIONS,
         sort_choice=sort_choice,
+    )
+
+
+# The reviews shown on a tutor's profile page.
+#   - Only student_to_tutor reviews. tutor_to_student reviews are a tutor's notes about a student
+#     and are never public.
+#   - Only visible reviews. An admin can hide a review without deleting it.
+#   - Reviews point at a session, and the session says which tutor taught it (the first ?).
+#   - Newest first. id breaks ties when two reviews share the same second.
+#   - Reviews are anonymous: no student column is selected at all, so no student name, email,
+#     or id can ever reach the page, even by a template mistake. Many students are minors.
+PROFILE_REVIEWS_SQL = """
+    SELECT reviews.rating, reviews.comment, reviews.created_at
+    FROM reviews
+    JOIN sessions ON sessions.id = reviews.session_id
+    WHERE sessions.tutor_id = ?
+        AND reviews.direction = 'student_to_tutor'
+        AND reviews.status = 'visible'
+    ORDER BY reviews.created_at DESC, reviews.id DESC
+    LIMIT ?
+"""
+
+# Show at most this many reviews, newest first, so a tutor with hundreds of reviews
+# does not produce a giant page. The rating summary at the top still counts all of them.
+MAX_REVIEWS_SHOWN = 20
+
+
+# Open times on a tutor's profile page: only OPEN slots (never booked or removed ones) that start
+# after now and before the end of the window. Booked slots are left out completely, because showing
+# them would reveal when another student has a session.
+# Times are stored as text like 2026-12-01T21:00:00Z, which sorts in time order, so > and < work on it.
+PROFILE_SLOTS_SQL = """
+    SELECT start_at
+    FROM availability_slots
+    WHERE tutor_id = ?
+        AND status = 'open'
+        AND start_at > ?
+        AND start_at < ?
+    ORDER BY start_at
+"""
+
+# How many days ahead the profile page shows open times.
+AVAILABILITY_DAYS = 14
+
+# The exact text format every time is stored in (UTC, ending in Z).
+UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def utc_now():
+    """The current time in UTC. Kept in its own small function so tests can replace it with a fixed time."""
+    return datetime.now(timezone.utc)
+
+
+def group_slots_by_day(rows):
+    """Turn slot rows (each with a UTC start_at) into Boston-time days, in order, like:
+        [("Mon, Dec 1", ["4:00 PM", "5:00 PM"]), ("Tue, Dec 2", ["4:00 PM"])]
+    Grouping happens AFTER converting to Boston time, because 1 AM UTC on Dec 2 is still Dec 1 in Boston."""
+    days = []
+    for row in rows:
+        # Read the stored text, mark it as UTC, and convert it to Boston time.
+        local = datetime.strptime(row["start_at"], UTC_FORMAT).replace(tzinfo=timezone.utc).astimezone(BOSTON)
+
+        # Labels: "Mon, Dec 1" for the day and "4:00 PM" for the time.
+        # lstrip("0") turns "04" into "4" (avoids %-I, which only works on a Mac).
+        day_label = local.strftime(f"%a, %b {local.day}")
+        time_label = local.strftime("%I").lstrip("0") + local.strftime(":%M %p")
+
+        # Rows arrive sorted by time, so a new day always starts a new group at the end of the list.
+        if days and days[-1][0] == day_label:
+            days[-1][1].append(time_label)
+        else:
+            days.append((day_label, [time_label]))
+    return days
+
+
+# The biggest whole number SQLite can store.
+SQLITE_MAX_INTEGER = 2**63 - 1
+
+
+# One tutor's public profile page, like /tutors/4.
+# <int:tutor_id> is a slot in the URL: Flask puts the number into tutor_id.
+# "int:" means only whole numbers match, so /tutors/banana is a 404 before this code even runs.
+@app.route("/tutors/<int:tutor_id>")
+def tutor_profile(tutor_id):
+    # SQLite cannot store whole numbers above 2**63 - 1 (about 9.2 quintillion). A bigger number
+    # from the URL would crash the query with an OverflowError (a 500 server error). No real id can
+    # be that big, so treat it like any other missing tutor.
+    if tutor_id > SQLITE_MAX_INTEGER:
+        abort(404)
+
+    # The same query as the directory, with the same public rules, plus "this one tutor".
+    # tutor_id comes from the URL, so it goes in through a ? placeholder, never pasted into the SQL.
+    conditions = list(PUBLIC_TUTOR_CONDITIONS) + ["users.id = ?"]
+    sql = DIRECTORY_SELECT + " WHERE " + " AND ".join(conditions) + DIRECTORY_GROUP
+    rows = db.query(sql, [tutor_id])
+
+    # No row means the tutor does not exist OR is not public (pending, hidden, deactivated).
+    # Both cases get the exact same 404 page, so a visitor guessing numbers cannot tell
+    # a hidden tutor apart from an id that was never used.
+    if not rows:
+        abort(404)
+
+    # Reviews are only looked up AFTER the tutor passed the public rules above,
+    # so a hidden tutor's reviews are never even queried.
+    reviews = db.query(PROFILE_REVIEWS_SQL, [tutor_id, MAX_REVIEWS_SHOWN])
+
+    # Open times from now until AVAILABILITY_DAYS from now. Both ends are worked out in Python
+    # (not with SQLite's 'now'), so tests can freeze the clock and get the same result every run.
+    now = utc_now()
+    window_end = now + timedelta(days=AVAILABILITY_DAYS)
+    slot_rows = db.query(PROFILE_SLOTS_SQL, [tutor_id, now.strftime(UTC_FORMAT), window_end.strftime(UTC_FORMAT)])
+
+    return render_template(
+        "profile.html",
+        tutor=rows[0],
+        reviews=reviews,
+        max_reviews=MAX_REVIEWS_SHOWN,
+        open_days=group_slots_by_day(slot_rows),
+        availability_days=AVAILABILITY_DAYS,
     )

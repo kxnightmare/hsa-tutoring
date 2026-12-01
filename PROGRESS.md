@@ -203,3 +203,42 @@ Each entry: what I did, current state, what is next, decisions, and my to-dos.
 **Next**
 - Me: milestone 3, step 1 (the `/tutors/<id>` route and the lookup query).
 - Budom: milestone 4 on the `milestone-4` branch.
+
+---
+
+## 2026-11-30 (Marcus, milestone 3 done)
+
+**What I did**
+- Built the tutor profile page at `/tutors/<id>`: photo, name, headline, rating, online / in person, subjects, bio, reviews, and open times.
+- Made every directory card link to its tutor's profile. The whole card is clickable, but there is still only one real link per card for screen readers.
+- Moved the three public rules (active account, approved, searchable) into one shared list, `PUBLIC_TUTOR_CONDITIONS`, used by both `/tutors` and `/tutors/<id>`.
+- Added tests/test_profile.py (93 tests). Full suite: 272 passing, 1 expected failure.
+
+**Concepts I learned**
+- URL variables: `<int:tutor_id>` puts the number from the URL into the function. Non-numbers never reach the code.
+- `abort(404)` stops a route early with a "Not Found" page.
+- `url_for` builds links from the route's function name, so links stay right if a URL pattern changes.
+- Grouping times by day has to happen after converting to Boston time. Midnight UTC is still the evening before in Boston.
+- Putting "now" in its own small function (`utc_now()`) lets tests freeze the clock with `patch`.
+- A sabotage check: break a rule on purpose and confirm the tests fail. Tests that cannot fail prove nothing.
+- `flask run` without `--debug` keeps the old templates until a restart, while CSS updates right away. `--debug` reloads automatically, but its error page can run code, so it is for my laptop only.
+
+**Decisions**
+- A hidden tutor and an id that does not exist get the exact same 404 page, so guessing numbers reveals nothing.
+- Reviews are anonymous ("Student · March 2025"). Many students are minors, and a name on a review proves that person was tutored. The query selects no student columns at all.
+- Only `student_to_tutor` reviews that are visible show. A tutor's notes about a student are never public.
+- Open times show only open slots in the next 14 days. Booked slots are left out, because they would reveal when another student has a session.
+- Bios and review comments keep their line breaks with CSS (`white-space: pre-line`), never with `|safe`. The profile page has no `|safe` at all.
+
+**Bugs found along the way**
+- A huge number in the URL (`/tutors/99999999999999999999`) crashed the page with a 500, because SQLite cannot hold numbers that big. Now it is a normal 404.
+- Flask accepts full-width digits (`/tutors/１`) and leading zeros (`/tutors/004`). Harmless, because they still pass through the public rules, and tests now prove a hidden tutor cannot be reached that way.
+
+**Known gaps (later)**
+- "All tutors" on a profile goes back to the full list and drops any filters. The browser Back button keeps them.
+- On the autumn clock-change day, two different slots can both read "1:00 AM".
+- Production must run with debug off (add to the milestone 10 security pass).
+
+**Next**
+- Merge milestone 3 into `main` through a pull request.
+- Milestone 5 (booking) once Budom's login (milestone 4) is merged.
