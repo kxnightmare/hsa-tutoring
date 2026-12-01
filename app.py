@@ -27,7 +27,8 @@ from dotenv import load_dotenv
 # and submitted form fields (request.form).
 # session is the signed login cookie. g is a per-request scratch pad (g.user holds who is logged in).
 # redirect sends the browser to another page, and url_for builds that page's address from its function name.
-from flask import Flask, abort, g, redirect, render_template, request, session, url_for
+# flash saves a one-time message (like "Saved Sofia.") that the next page shows once.
+from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
 
 # werkzeug comes with Flask. check_password_hash scrambles a typed password the same way the stored hash
 # was made and compares the two. generate_password_hash makes a hash (used once below for timing).
@@ -873,6 +874,27 @@ def no_caching_when_logged_in(response):
 ROLE_LABELS = {"student": "Student", "parent": "Parent or guardian", "tutor": "Tutor", "admin": "Admin"}
 
 
+def account_intake_summary(student_id):
+    """A student's welcome answers as friendly labels for the account page, or None if not answered yet."""
+    values = current_intake(student_id)
+    if not values["format"]:
+        return None
+    names = db.query(
+        """
+        SELECT subjects.name FROM student_intake_subjects
+        JOIN subjects ON subjects.id = student_intake_subjects.subject_id
+        WHERE student_intake_subjects.student_id = ? AND student_intake_subjects.status = 'active'
+        ORDER BY subjects.name
+        """,
+        (student_id,),
+    )
+    return {
+        "subjects": ", ".join(row["name"] for row in names),
+        "format": FORMAT_CHOICES.get(values["format"], values["format"]),
+        "goal": GOAL_CHOICES.get(values["goal"], values["goal"]),
+    }
+
+
 @app.route("/account")
 @login_required
 def account():
@@ -883,10 +905,12 @@ def account():
         one=True,
     )
 
-    # A student's own graduation year, if a profile exists.
+    # A student's own graduation year (if a profile exists) and welcome answers (if given).
     profile = None
+    intake = None
     if me["role"] == "student":
         profile = db.query("SELECT graduation_year FROM student_profiles WHERE user_id = ?", (me["id"],), one=True)
+        intake = account_intake_summary(me["id"])
 
     # A parent's children: only ACTIVE links, oldest link first. Each child also passes can_act_for,
     # so this list can never show a child the parent is not allowed to act for.
@@ -894,10 +918,12 @@ def account():
     if me["role"] == "parent":
         rows = db.query(
             """
-            SELECT users.id, users.first_name, users.last_name, student_profiles.graduation_year
+            SELECT users.id, users.first_name, users.last_name, student_profiles.graduation_year,
+                   student_intake.student_id IS NOT NULL AS has_intake
             FROM parent_students
             JOIN users ON users.id = parent_students.student_id
             LEFT JOIN student_profiles ON student_profiles.user_id = users.id
+            LEFT JOIN student_intake ON student_intake.student_id = users.id
             WHERE parent_students.parent_id = ? AND parent_students.status = 'active'
             ORDER BY parent_students.created_at, users.id
             """,
@@ -910,7 +936,9 @@ def account():
         me=me,
         role_label=ROLE_LABELS.get(me["role"], me["role"]),
         profile=profile,
+        intake=intake,
         children=children,
+        can_add_child=me["role"] == "parent" and active_child_count(me["id"]) < MAX_CHILDREN,
     )
 
 
@@ -1080,7 +1108,8 @@ def signup_student():
 
     # Budom's decision: a new account is logged in straight away (until the browser closes).
     start_logged_in_session(user_id, remember=False)
-    return redirect(url_for("tutors"))
+    # Next stop: the welcome questions (step 7). They can be skipped.
+    return redirect(url_for("welcome"))
 
 
 @app.route("/signup/parent", methods=["GET", "POST"])
@@ -1101,7 +1130,284 @@ def signup_parent():
         return render_template("signup_parent.html", values=values, errors=errors), 400
 
     start_logged_in_session(user_id, remember=False)
-    # Children are added in the welcome step (step 7). Until that exists, the account page is the next stop.
+    # Next stop: adding the first child (the parent version of the welcome step).
+    return redirect(url_for("add_child"))
+
+
+# ============================================================
+# The welcome step (milestone 4, step 7)
+#   /welcome                       sends each person to the right place
+#   /students/<id>/welcome         a student's three questions (first time, or changing the answers later)
+#   /children/new                  a parent adds a child: name, graduation year, and that child's answers
+# The child's id is always in the address (Budom's decision), and every page checks can_act_for first.
+# ============================================================
+
+# The answers offered for each question. The keys are the short codes stored in the database
+# (they match the CHECK rules on student_intake). The values are the labels people see.
+FORMAT_CHOICES = {"online": "Online", "in_person": "In person", "either": "Either is fine"}
+GOAL_CHOICES = {
+    "test_prep": "Test prep (SAT, ACT, and similar)",
+    "class_help": "Help with a class",
+    "getting_ahead": "Getting ahead",
+    "other": "Something else",
+}
+
+# A parent can have at most this many active children, so nobody can create thousands of fake child accounts.
+MAX_CHILDREN = 10
+
+SUBJECTS_MISSING_ERROR = "Pick at least one subject."
+SUBJECTS_INVALID_ERROR = "Choose subjects from the list."
+FORMAT_ERROR = "Choose online, in person, or either."
+GOAL_ERROR = "Choose a main goal."
+CHILD_LIMIT_ERROR = f"An account can have at most {MAX_CHILDREN} children. Contact HSA to add more."
+
+
+def active_subjects():
+    """The subjects offered as checkboxes: active ones only, A to Z."""
+    return db.query("SELECT id, name FROM subjects WHERE status = 'active' ORDER BY name")
+
+
+def read_intake_fields(form, subjects):
+    """Read and check the three welcome questions. Returns (values, errors).
+
+    values["subjects"] is a list of subject ids, in the same A to Z order as the checkboxes.
+    Every id must be one of the active subjects on offer: an edited form cannot slip in a retired
+    subject, a made-up id, or text.
+    """
+    offered_ids = [row["id"] for row in subjects]
+    picked = set()
+    invalid = False
+    # getlist returns every value sent for "subjects" (one per ticked checkbox).
+    for text in form.getlist("subjects"):
+        try:
+            subject_id = int(text.strip())
+        except ValueError:
+            invalid = True
+            continue
+        if subject_id in offered_ids:
+            picked.add(subject_id)
+        else:
+            invalid = True
+
+    values = {
+        "subjects": [subject_id for subject_id in offered_ids if subject_id in picked],
+        "format": form.get("format", ""),
+        "goal": form.get("goal", ""),
+    }
+
+    errors = {}
+    if invalid:
+        errors["subjects"] = [SUBJECTS_INVALID_ERROR]
+    elif not values["subjects"]:
+        errors["subjects"] = [SUBJECTS_MISSING_ERROR]
+    if values["format"] not in FORMAT_CHOICES:
+        errors["format"] = [FORMAT_ERROR]
+    if values["goal"] not in GOAL_CHOICES:
+        errors["goal"] = [GOAL_ERROR]
+    return values, errors
+
+
+def save_intake(con, student_id, values):
+    """Save one student's answers inside an open transaction (con), creating or updating them.
+
+    Unpicked subjects are marked 'removed' and re-picked ones become 'active' again: rows are never deleted.
+    """
+    # "Upsert": insert the answers, or if this student already has a row, update it instead.
+    # excluded.goal means "the goal from the row that was just attempted".
+    con.execute(
+        """
+        INSERT INTO student_intake (student_id, format_preference, goal) VALUES (?, ?, ?)
+        ON CONFLICT (student_id) DO UPDATE SET format_preference = excluded.format_preference, goal = excluded.goal
+        """,
+        (student_id, values["format"], values["goal"]),
+    )
+
+    # The subjects this student has picked at any time, with their current status.
+    existing = {
+        row["subject_id"]: row["status"]
+        for row in con.execute(
+            "SELECT subject_id, status FROM student_intake_subjects WHERE student_id = ?", (student_id,)
+        ).fetchall()
+    }
+    picked = set(values["subjects"])
+
+    for subject_id in picked:
+        if subject_id not in existing:
+            con.execute("INSERT INTO student_intake_subjects (student_id, subject_id) VALUES (?, ?)", (student_id, subject_id))
+        elif existing[subject_id] == "removed":
+            con.execute(
+                "UPDATE student_intake_subjects SET status = 'active' WHERE student_id = ? AND subject_id = ?",
+                (student_id, subject_id),
+            )
+
+    for subject_id, status in existing.items():
+        if subject_id not in picked and status == "active":
+            con.execute(
+                "UPDATE student_intake_subjects SET status = 'removed' WHERE student_id = ? AND subject_id = ?",
+                (student_id, subject_id),
+            )
+
+
+def current_intake(student_id):
+    """A student's saved answers in the same shape read_intake_fields returns, or empty answers if none yet."""
+    row = db.query("SELECT format_preference, goal FROM student_intake WHERE student_id = ?", (student_id,), one=True)
+    if row is None:
+        return {"subjects": [], "format": "", "goal": ""}
+    subjects = db.query(
+        "SELECT subject_id FROM student_intake_subjects WHERE student_id = ? AND status = 'active'", (student_id,)
+    )
+    return {
+        "subjects": [r["subject_id"] for r in subjects],
+        "format": row["format_preference"],
+        "goal": row["goal"],
+    }
+
+
+def tutor_search_for(values):
+    """The Find a tutor address filtered to match the answers: the first picked subject, plus the format.
+
+    The directory filters by one subject at a time. "Either" means no format filter.
+    """
+    args = {}
+    if values["subjects"]:
+        args["subject"] = values["subjects"][0]
+    if values["format"] in FORMAT_FILTERS:
+        args["format"] = values["format"]
+    return url_for("tutors", **args)
+
+
+@app.route("/welcome")
+@login_required
+def welcome():
+    # Students answer for themselves. Parents add a child. Tutors and admins have no welcome step.
+    if g.user["role"] == "student":
+        return redirect(url_for("student_welcome", student_id=g.user["id"]))
+    if g.user["role"] == "parent":
+        return redirect(url_for("add_child"))
+    return redirect(url_for("account"))
+
+
+@app.route("/students/<int:student_id>/welcome", methods=["GET", "POST"])
+@login_required
+def student_welcome(student_id):
+    # The same 404 for "no such student" and "not allowed", so changing the number in the address reveals nothing.
+    if not can_act_for(student_id):
+        abort(404)
+
+    # The answers belong to a student profile (made at sign-up). No profile: nothing to attach them to.
+    student = db.query(
+        """
+        SELECT users.id, users.first_name FROM users
+        JOIN student_profiles ON student_profiles.user_id = users.id
+        WHERE users.id = ?
+        """,
+        (student_id,),
+        one=True,
+    )
+    if student is None:
+        abort(404)
+
+    # True when a student answers for themselves; False when a parent (or admin) answers for them.
+    is_self = g.user["id"] == student_id
+    subjects = active_subjects()
+
+    if request.method == "GET":
+        return render_template(
+            "welcome.html", student=student, is_self=is_self, subjects=subjects,
+            values=current_intake(student_id), errors={},
+            format_choices=FORMAT_CHOICES, goal_choices=GOAL_CHOICES,
+        )
+
+    values, errors = read_intake_fields(request.form, subjects)
+    if errors:
+        return render_template(
+            "welcome.html", student=student, is_self=is_self, subjects=subjects,
+            values=values, errors=errors,
+            format_choices=FORMAT_CHOICES, goal_choices=GOAL_CHOICES,
+        ), 400
+
+    with db.transaction() as con:
+        save_intake(con, student_id, values)
+
+    # A student goes straight to matching tutors. A parent goes back to the account page.
+    if is_self:
+        return redirect(tutor_search_for(values))
+    flash(f"Saved the answers for {student['first_name']}.")
+    return redirect(url_for("account"))
+
+
+def active_child_count(parent_id):
+    """How many children this parent is actively linked to (the MAX_CHILDREN cap counts these)."""
+    return db.query(
+        "SELECT count(*) AS n FROM parent_students WHERE parent_id = ? AND status = 'active'", (parent_id,), one=True
+    )["n"]
+
+
+@app.route("/children/new", methods=["GET", "POST"])
+@role_required("parent")
+def add_child():
+    subjects = active_subjects()
+    years = graduation_years(boston_year())
+    at_limit = active_child_count(g.user["id"]) >= MAX_CHILDREN
+
+    def show(values, errors, status=200):
+        return render_template(
+            "child_new.html", values=values, errors=errors, years=years, subjects=subjects,
+            format_choices=FORMAT_CHOICES, goal_choices=GOAL_CHOICES, at_limit=at_limit,
+            limit_message=CHILD_LIMIT_ERROR,
+        ), status
+
+    if request.method == "GET":
+        # Pre-fill the last name with the parent's (Budom's decision). It can be changed.
+        parent = db.query("SELECT last_name FROM users WHERE id = ?", (g.user["id"],), one=True)
+        return show({"last_name": parent["last_name"], "subjects": [], "format": "", "goal": ""}, {})
+
+    if at_limit:
+        return show({"subjects": [], "format": "", "goal": ""}, {"limit": [CHILD_LIMIT_ERROR]}, 400)
+
+    # The child's name and graduation year, checked with the same rules as sign-up.
+    child = {
+        "first_name": request.form.get("first_name", "").strip(),
+        "last_name": request.form.get("last_name", "").strip(),
+    }
+    errors = {}
+    for field, label in [("first_name", "First name"), ("last_name", "Last name")]:
+        problem = name_problem(child[field], label)
+        if problem:
+            errors[field] = [problem]
+
+    year_text = request.form.get("graduation_year", "").strip()
+    try:
+        graduation_year = int(year_text)
+    except ValueError:
+        graduation_year = None
+    if graduation_year not in years:
+        errors["graduation_year"] = [GRADUATION_YEAR_ERROR]
+
+    # The child's three welcome answers.
+    intake, intake_errors = read_intake_fields(request.form, subjects)
+    errors.update(intake_errors)
+
+    values = {**child, **intake, "graduation_year": year_text}
+    if errors:
+        return show(values, errors, 400)
+
+    # Everything for the child in ONE transaction: the account (no email or password), the link to this
+    # parent, the profile, and the answers. If any part fails, no half-made child is left behind.
+    with db.transaction() as con:
+        child_id = con.execute(
+            "INSERT INTO users (role, first_name, last_name) VALUES ('student', ?, ?)",
+            (child["first_name"], child["last_name"]),
+        ).lastrowid
+        con.execute("INSERT INTO parent_students (parent_id, student_id) VALUES (?, ?)", (g.user["id"], child_id))
+        con.execute("INSERT INTO student_profiles (user_id, graduation_year) VALUES (?, ?)", (child_id, graduation_year))
+        save_intake(con, child_id, intake)
+
+    flash(f"Added {child['first_name']}.")
+
+    # Two buttons share this form: "Save and add another child" and "Save and finish".
+    if request.form.get("next_step") == "add_another":
+        return redirect(url_for("add_child"))
     return redirect(url_for("account"))
 
 

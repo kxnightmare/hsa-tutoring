@@ -1,0 +1,39 @@
+{#
+  welcome.html: the three welcome questions for one student, the first time or to change answers later.
+  Receives: student (id, first_name), is_self (True when the student answers for themselves),
+  subjects, values (current answers), errors, format_choices, goal_choices.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Welcome questions | HSA Tutoring{% endblock %}
+
+{% block main %}
+    {% if is_self %}
+        <h1>Welcome, {{ student.first_name }}</h1>
+        <p class="muted">Three quick questions to help find the right tutor. Answers can be changed any time from the Account page.</p>
+    {% else %}
+        <h1>Welcome questions for {{ student.first_name }}</h1>
+        <p class="muted">Answers can be changed any time from the Account page.</p>
+    {% endif %}
+
+    {% if errors %}
+        <p class="form-error" role="alert">Some answers are missing. Details are below each question.</p>
+    {% endif %}
+
+    <form class="auth-form wide" method="post" action="{{ url_for('student_welcome', student_id=student.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        {% include "intake_fields.html" %}
+
+        <button type="submit">Save answers</button>
+    </form>
+
+    {# Skipping is allowed (Budom's decision). The account page reminds them later. #}
+    <p class="muted">
+        {% if is_self %}
+            <a href="{{ url_for('tutors') }}">Skip for now</a>
+        {% else %}
+            <a href="{{ url_for('account') }}">Back to Account</a>
+        {% endif %}
+    </p>
+{% endblock %}

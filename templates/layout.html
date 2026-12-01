@@ -46,6 +46,16 @@
 
     {# Each page puts its own content into this "main" block. #}
     <main class="container">
+        {#
+          One-time messages saved with flash() in app.py, like "Added Sofia." They show once, then disappear.
+          role="status" lets screen readers announce them politely.
+        #}
+        {% with messages = get_flashed_messages() %}
+            {% for message in messages %}
+                <p class="flash" role="status">{{ message }}</p>
+            {% endfor %}
+        {% endwith %}
+
         {% block main %}{% endblock %}
     </main>
 

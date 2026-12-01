@@ -466,3 +466,75 @@ body {
     padding: 0.75rem 1rem;
     margin: 0.5rem 0 1rem;
 }
+
+/* ---------- Welcome step (milestone 4, step 7) ---------- */
+
+/* Forms with checkbox grids need more room than the narrow login form. */
+.auth-form.wide {
+    max-width: 640px;
+}
+
+/* Each question is a fieldset: a light box with the question as its legend. */
+.choice-group {
+    border: 1px solid #e2e2e2;
+    border-radius: 8px;
+    padding: 0.75rem 1rem;
+    margin: 0 0 1rem;
+}
+
+.choice-group legend {
+    font-weight: bold;
+    padding: 0 0.3rem;
+}
+
+/* Subject checkboxes in columns that wrap on small screens. */
+.choice-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 0.25rem 1rem;
+}
+
+/* One checkbox or radio button with its label text beside it. */
+.choice {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.2rem 0;
+}
+
+/* Two submit buttons side by side. */
+.button-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+}
+
+/* The second, less important button: outlined instead of filled. */
+.auth-form button.secondary {
+    background: white;
+    color: #a51c30;
+    border: 1px solid #a51c30;
+}
+
+/* One-time messages like "Added Sofia.": green, so they read as good news. */
+.flash {
+    background: #eaf6ec;
+    border: 1px solid #bfe3c5;
+    color: #1d5b2a;
+    border-radius: 6px;
+    padding: 0.6rem 0.8rem;
+}
+
+/* The account page's "finish the welcome questions" reminder. */
+.reminder {
+    background: #fff8e6;
+    border: 1px solid #f0dca8;
+    border-radius: 6px;
+    padding: 0.6rem 0.8rem;
+}
+
+/* The "Change answers" link beside each child, pushed to the right. */
+.child-action {
+    float: right;
+    color: #a51c30;
+}

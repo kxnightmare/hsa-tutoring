@@ -1,0 +1,43 @@
+{#
+  intake_fields.html: the three welcome questions, shared by welcome.html (a student's own answers)
+  and child_new.html (a parent adding a child). Pulled in with {% include %}, so it sees the page's
+  values (current answers), errors, subjects, format_choices, and goal_choices.
+  Each group of checkboxes or radio buttons sits in a fieldset, whose legend is the question.
+#}
+{% from "form_macros.html" import field_errors %}
+
+<fieldset class="choice-group"{% if errors.get('subjects') %} aria-describedby="subjects-errors"{% endif %}>
+    <legend>Which subjects? (pick as many as needed)</legend>
+    {{ field_errors(errors, 'subjects') }}
+    <div class="choice-grid">
+        {% for subject in subjects %}
+            <label class="choice">
+                <input type="checkbox" name="subjects" value="{{ subject.id }}"
+                       {% if subject.id in values.get('subjects', []) %}checked{% endif %}>
+                {{ subject.name }}
+            </label>
+        {% endfor %}
+    </div>
+</fieldset>
+
+<fieldset class="choice-group"{% if errors.get('format') %} aria-describedby="format-errors"{% endif %}>
+    <legend>Online or in person?</legend>
+    {{ field_errors(errors, 'format') }}
+    {% for code, label in format_choices.items() %}
+        <label class="choice">
+            <input type="radio" name="format" value="{{ code }}" {% if values.get('format') == code %}checked{% endif %}>
+            {{ label }}
+        </label>
+    {% endfor %}
+</fieldset>
+
+<fieldset class="choice-group"{% if errors.get('goal') %} aria-describedby="goal-errors"{% endif %}>
+    <legend>What is the main goal?</legend>
+    {{ field_errors(errors, 'goal') }}
+    {% for code, label in goal_choices.items() %}
+        <label class="choice">
+            <input type="radio" name="goal" value="{{ code }}" {% if values.get('goal') == code %}checked{% endif %}>
+            {{ label }}
+        </label>
+    {% endfor %}
+</fieldset>

@@ -1,7 +1,8 @@
 {#
   account.html shows the logged-in person their own account (milestone 4).
   It only receives: me (name, email, role), role_label, profile (a student's graduation year),
-  and children (a parent's actively linked children, each already checked with can_act_for).
+  intake (a student's welcome answers as labels, or None), children (a parent's actively linked
+  children, each already checked with can_act_for), and can_add_child (a parent under the limit).
   Jinja escapes every value automatically, so nothing typed into a name can run as code.
 #}
 {% extends "layout.html" %}
@@ -28,6 +29,27 @@
         {% endif %}
     </dl>
 
+    {# A student's welcome answers, or a reminder to finish them (the step can be skipped at sign-up). #}
+    {% if profile %}
+        <h2>Welcome answers</h2>
+        {% if intake %}
+            <dl class="account-details">
+                <dt>Subjects</dt>
+                <dd>{{ intake.subjects }}</dd>
+                <dt>Online or in person</dt>
+                <dd>{{ intake.format }}</dd>
+                <dt>Main goal</dt>
+                <dd>{{ intake.goal }}</dd>
+            </dl>
+            <p><a href="{{ url_for('student_welcome', student_id=me.id) }}">Change answers</a></p>
+        {% else %}
+            <p class="reminder">
+                <a href="{{ url_for('student_welcome', student_id=me.id) }}">Finish the welcome questions</a>
+                to help find the right tutor.
+            </p>
+        {% endif %}
+    {% endif %}
+
     {# Only parents get this section. #}
     {% if me.role == "parent" %}
         <h2>Children</h2>
@@ -39,11 +61,18 @@
                         {% if child.graduation_year %}
                             <span class="muted">· Class of {{ child.graduation_year }}</span>
                         {% endif %}
+                        {# The child's id is in the address. That page checks can_act_for before showing anything. #}
+                        <a class="child-action" href="{{ url_for('student_welcome', student_id=child.id) }}">
+                            {% if child.has_intake %}Change answers{% else %}Finish welcome questions{% endif %}
+                        </a>
                     </li>
                 {% endfor %}
             </ul>
         {% else %}
             <p class="muted">No children added yet.</p>
+        {% endif %}
+        {% if can_add_child %}
+            <p><a href="{{ url_for('add_child') }}">Add a child</a></p>
         {% endif %}
     {% endif %}
 {% endblock %}

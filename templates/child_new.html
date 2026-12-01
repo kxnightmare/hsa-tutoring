@@ -1,0 +1,59 @@
+{#
+  child_new.html: a parent adds a child (the parent version of the welcome step).
+  The child gets no email or password of their own: the parent logs in for them.
+  Receives: values (what was typed), errors, years (graduation years on offer), subjects,
+  format_choices, goal_choices, and at_limit (True when the parent already has the most children allowed).
+#}
+{% extends "layout.html" %}
+{% from "form_macros.html" import field_errors, described_by %}
+
+{% block title %}Add a child | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Add a child</h1>
+
+    {% if at_limit %}
+        <p class="form-error" role="alert">{{ limit_message }}</p>
+        <p><a href="{{ url_for('account') }}">Back to Account</a></p>
+    {% else %}
+        <p class="muted">Each child gets their own sessions and packages. More children can be added after this one.</p>
+
+        {% if errors %}
+            <p class="form-error" role="alert">Some fields need fixing. Details are below each one.</p>
+        {% endif %}
+
+        <form class="auth-form wide" method="post" action="{{ url_for('add_child') }}" novalidate>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <label for="first_name">Child's first name</label>
+            <input id="first_name" name="first_name" type="text" value="{{ values.get('first_name', '') }}"
+                   maxlength="100" required{{ described_by(errors, 'first_name') }}>
+            {{ field_errors(errors, 'first_name') }}
+
+            {# Pre-filled with the parent's last name. It can be changed. #}
+            <label for="last_name">Child's last name</label>
+            <input id="last_name" name="last_name" type="text" value="{{ values.get('last_name', '') }}"
+                   maxlength="100" required{{ described_by(errors, 'last_name') }}>
+            {{ field_errors(errors, 'last_name') }}
+
+            <label for="graduation_year">High school graduation year</label>
+            <select id="graduation_year" name="graduation_year" required{{ described_by(errors, 'graduation_year') }}>
+                <option value="">Choose a year</option>
+                {% for year in years %}
+                    <option value="{{ year }}" {% if values.get('graduation_year') == year|string %}selected{% endif %}>{{ year }}</option>
+                {% endfor %}
+            </select>
+            {{ field_errors(errors, 'graduation_year') }}
+
+            {% include "intake_fields.html" %}
+
+            {# Two submit buttons. The one clicked sends its own name and value, so the server knows which. #}
+            <div class="button-row">
+                <button type="submit" name="next_step" value="add_another">Save and add another child</button>
+                <button type="submit" name="next_step" value="done" class="secondary">Save and finish</button>
+            </div>
+        </form>
+
+        <p class="muted"><a href="{{ url_for('account') }}">Skip for now</a></p>
+    {% endif %}
+{% endblock %}

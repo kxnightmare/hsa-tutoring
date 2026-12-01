@@ -174,10 +174,11 @@ class TestChoicePage(SignupTestCase):
 
 class TestStudentSignupWorks(SignupTestCase):
 
-    def test_new_student_is_saved_logged_in_and_sent_to_find_a_tutor(self):
+    def test_new_student_is_saved_logged_in_and_sent_to_the_welcome_step(self):
+        # Step 7 changed this on purpose: sign-up now goes to the welcome questions (was /tutors in step 6).
         response = self.post("/signup/student", self.student_form())
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers["Location"], "/tutors")
+        self.assertEqual(response.headers["Location"], "/welcome")
         user = self.rows("SELECT * FROM users WHERE email = 'ella@example.edu'")[0]
         self.assertEqual((user["role"], user["first_name"], user["last_name"], user["status"]), ("student", "Ella", "Brooks", "active"))
         self.assertEqual(self.logged_in_id(), user["id"])
@@ -417,10 +418,11 @@ class TestStudentSignupRefused(SignupTestCase):
 
 class TestParentSignup(SignupTestCase):
 
-    def test_new_parent_is_saved_logged_in_and_sent_to_account(self):
+    def test_new_parent_is_saved_logged_in_and_sent_to_add_a_child(self):
+        # Step 7 changed this on purpose: a new parent goes straight to adding a child (was /account in step 6).
         response = self.post("/signup/parent", self.parent_form())
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers["Location"], "/account")
+        self.assertEqual(response.headers["Location"], "/children/new")
         user = self.rows("SELECT * FROM users WHERE email = 'rosa@example.edu'")[0]
         self.assertEqual(user["role"], "parent")
         self.assertEqual(self.logged_in_id(), user["id"])
