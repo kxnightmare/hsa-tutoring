@@ -3,7 +3,7 @@
   It only receives: me (name, email, role), role_label, profile (a student's graduation year),
   intake (a student's welcome answers as labels, or None), parents (a student's linked parents),
   my_code_expires (when a student's active link code ends, or None), children (a parent's actively linked
-  children, each already checked with can_act_for, with no_login and code_expires), and can_add_child
+  children, each already checked with can_act_for, with no_login, code_expires, and setup_expires), and can_add_child
   (a parent under the limit).
   Jinja escapes every value automatically, so nothing typed into a name can run as code.
 #}
@@ -58,7 +58,11 @@
         {% if parents %}
             <ul class="child-list">
                 {% for parent in parents %}
-                    <li>{{ parent.first_name }} {{ parent.last_name }}</li>
+                    <li>
+                        {{ parent.first_name }} {{ parent.last_name }}
+                        {# Budom's decision: a student can remove a parent (a confirm page comes first). #}
+                        <a class="child-action" href="{{ url_for('remove_parent', parent_id=parent.id) }}">Remove</a>
+                    </li>
                 {% endfor %}
             </ul>
         {% else %}
@@ -102,7 +106,17 @@
                             {% if child.code_expires %}
                                 <span class="muted">Code active until {{ child.code_expires | boston_time }}</span>
                             {% endif %}
+                            {# A setup code lets the child set up their own login on the same account. #}
+                            <form class="inline-form child-action" method="post" action="{{ url_for('make_setup_code', student_id=child.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit">Set up a login for {{ child.first_name }}</button>
+                            </form>
+                            {% if child.setup_expires %}
+                                <span class="muted">Setup code active until {{ child.setup_expires | boston_time }}</span>
+                            {% endif %}
                         {% endif %}
+                        {# A confirm page comes first, and explains when this is not allowed. #}
+                        <a class="child-action" href="{{ url_for('stop_managing', student_id=child.id) }}">Stop managing</a>
                     </li>
                 {% endfor %}
             </ul>

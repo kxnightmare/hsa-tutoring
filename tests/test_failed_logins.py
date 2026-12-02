@@ -222,8 +222,15 @@ class TestSignupAttempts(unittest.TestCase):
         self.assertRegex(self.value("SELECT created_at FROM signup_attempts LIMIT 1"),
                          r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
-    def test_only_the_two_outcomes_are_allowed(self):
-        for bad in ["failed", "Created", "", None]:
+    def test_the_three_outcomes_are_allowed(self):
+        # 'wrong_code' was added for setup codes typed on the child login setup page (step 4).
+        for outcome in ["created", "email_taken", "wrong_code"]:
+            with self.subTest(outcome=outcome):
+                self.add(outcome)
+        self.assertEqual(self.value("SELECT count(*) FROM signup_attempts"), 3)
+
+    def test_only_the_three_outcomes_are_allowed(self):
+        for bad in ["failed", "Created", "", None, "Wrong_code", "wrong code"]:
             with self.subTest(outcome=bad):
                 self.assertRejected("INSERT INTO signup_attempts (outcome, ip) VALUES (?, '1.2.3.4')", (bad,))
 

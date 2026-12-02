@@ -1049,7 +1049,7 @@ def account():
         # The parents who can act for this student (active links only), so the student always knows who has access.
         parents = db.query(
             """
-            SELECT users.first_name, users.last_name FROM parent_students
+            SELECT users.id, users.first_name, users.last_name FROM parent_students
             JOIN users ON users.id = parent_students.parent_id
             WHERE parent_students.student_id = ? AND parent_students.status = 'active'
             ORDER BY parent_students.created_at, users.id
@@ -1080,6 +1080,7 @@ def account():
         children = [dict(row) for row in rows if can_act_for(row["id"])]
         for child in children:
             child["code_expires"] = active_link_code_expiry(child["id"]) if child["no_login"] else None
+            child["setup_expires"] = active_setup_code_expiry(child["id"]) if child["no_login"] else None
 
     return render_template(
         "account.html",
@@ -1400,6 +1401,289 @@ def link_child():
         return show_form(LINK_CODE_WRONG_ERROR, 400)
 
     flash(f"Linked {found['first_name']}.")
+    return redirect(url_for("account"))
+
+
+# ============================================================
+# A child's own login, and removing links (milestone 4 follow-up, Budom's decisions)
+#   POST /students/<id>/setup-code          a parent makes a one-time setup code for a child with no login
+#   POST /students/<id>/setup-code/cancel   call it off
+#   /signup/setup                           the child types the code with their own email and password
+#   /students/<id>/stop-managing            a parent removes their own link (if someone else remains)
+#   /account/parents/<id>/remove            a student removes a parent from their account
+# The child keeps the same users row, so every session, package, and answer stays theirs.
+# ============================================================
+
+SETUP_CODE_WRONG_ERROR = "That setup code doesn't work. Check it, or ask the parent for a new one."
+# The other account might be a duplicate of this child (the TutorOcean problem), which only HSA can combine.
+SETUP_EMAIL_TAKEN_ERROR = "An account with this email already exists. Contact HSA to combine the two accounts."
+LAST_PARENT_ERROR = (
+    "This child has no login of their own and no other parent, so nobody could reach their account. "
+    "Set up a login for them first, or contact HSA."
+)
+
+
+def can_make_setup_code(student_id):
+    """True if the logged-in person may make (or cancel) a setup code: a linked parent, for a child with no login."""
+    if g.user is None or g.user["role"] != "parent" or not can_act_for(student_id):
+        return False
+    return db.query("SELECT email FROM users WHERE id = ?", (student_id,), one=True)["email"] is None
+
+
+def active_setup_code_expiry(student_id):
+    """When this child's active, unexpired setup code stops working (UTC text), or None."""
+    row = db.query(
+        "SELECT expires_at FROM login_setup_codes WHERE student_id = ? AND status = 'active' AND expires_at > ?",
+        (student_id, utc_now().strftime(UTC_FORMAT)),
+        one=True,
+    )
+    return row["expires_at"] if row else None
+
+
+def find_usable_setup_code(normalized_code):
+    """The code's row with the child's name, or None if it cannot be used right now.
+
+    Usable means: active, not expired, the child still has no login and is not deactivated, and the parent
+    who made it is still linked to the child.
+    """
+    row = db.query(
+        """
+        SELECT login_setup_codes.id, login_setup_codes.student_id, login_setup_codes.created_by,
+               users.first_name, users.email, users.status
+        FROM login_setup_codes
+        JOIN users ON users.id = login_setup_codes.student_id
+        WHERE login_setup_codes.code_hash = ? AND login_setup_codes.status = 'active' AND login_setup_codes.expires_at > ?
+        """,
+        (hash_link_code(normalized_code), utc_now().strftime(UTC_FORMAT)),
+        one=True,
+    )
+    if row is None or row["status"] == "deactivated" or row["email"] is not None:
+        return None
+    still_linked = db.query(
+        "SELECT 1 FROM parent_students WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+        (row["created_by"], row["student_id"]),
+        one=True,
+    )
+    return row if still_linked else None
+
+
+@app.route("/students/<int:student_id>/setup-code", methods=["POST"])
+@login_required
+def make_setup_code(student_id):
+    if not can_make_setup_code(student_id):
+        abort(404)
+
+    code = new_link_code()
+    now = utc_now()
+    expires_at = (now + timedelta(hours=LINK_CODE_HOURS)).strftime(UTC_FORMAT)
+    now_text = now.strftime(UTC_FORMAT)
+    with db.transaction() as con:
+        con.execute(
+            "UPDATE login_setup_codes SET status = 'cancelled' WHERE student_id = ? AND status = 'active'", (student_id,)
+        )
+        con.execute(
+            "INSERT INTO login_setup_codes (student_id, created_by, code_hash, expires_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (student_id, g.user["id"], hash_link_code(normalize_link_code(code)), expires_at, now_text, now_text),
+        )
+
+    student = db.query("SELECT first_name, last_name FROM users WHERE id = ?", (student_id,), one=True)
+    # Shown once, as the response to the POST (the code is not stored anywhere it could be shown again).
+    return render_template(
+        "setup_code.html", code=code, student=student, expires_at=expires_at, student_id=student_id
+    )
+
+
+@app.route("/students/<int:student_id>/setup-code/cancel", methods=["POST"])
+@login_required
+def cancel_setup_code(student_id):
+    if not can_make_setup_code(student_id):
+        abort(404)
+    with db.transaction() as con:
+        con.execute(
+            "UPDATE login_setup_codes SET status = 'cancelled' WHERE student_id = ? AND status = 'active'", (student_id,)
+        )
+    flash("Setup code cancelled.")
+    return redirect(url_for("account"))
+
+
+class SetupCodeAlreadyUsed(Exception):
+    """Raised inside the setup transaction when the code or the child's login was used a moment earlier."""
+
+
+@app.route("/signup/setup", methods=["GET", "POST"])
+def setup_login():
+    # Someone already logged in is not a child setting up a first login.
+    if g.user:
+        return redirect(landing_page(g.user))
+
+    def show(values, errors, status=200, limit_error=None):
+        return render_template("signup_setup.html", values=values, errors=errors, limit_error=limit_error), status
+
+    if request.method == "GET":
+        return show({}, {})
+
+    ip = client_ip()
+    # The sign-up limit (step 1) covers this page too: it creates a login, and wrong codes count toward it.
+    if signup_is_limited(ip):
+        return show({}, {}, 429, SIGNUP_LIMIT_ERROR)
+
+    typed_code = request.form.get("code", "")
+    values = {"code": typed_code[:20], "email": normalize_email(request.form.get("email", ""))}
+    password = request.form.get("password", "")
+    confirm = request.form.get("confirm_password", "")
+
+    # The code is checked first. Until it works, nothing is said about the email, so this page
+    # cannot be used to find out which emails have accounts.
+    code = normalize_link_code(typed_code)
+    if not code:
+        # Not even the shape of a code: a typo, so it is not counted.
+        return show(values, {"code": [LINK_CODE_FORMAT_ERROR]}, 400)
+    found = find_usable_setup_code(code)
+    if found is None:
+        with db.transaction() as con:
+            record_signup_attempt(con, "wrong_code", ip)
+        return show(values, {"code": [SETUP_CODE_WRONG_ERROR]}, 400)
+
+    # The child's own email and password, with the same rules as sign-up.
+    errors = {}
+    problem = email_problem(values["email"])
+    if problem:
+        errors["email"] = [problem]
+    elif email_is_taken(values["email"]):
+        errors["email"] = [SETUP_EMAIL_TAKEN_ERROR]
+        record_email_taken()
+    problems = password_problems(password)
+    if problems:
+        errors["password"] = problems
+    if password != confirm:
+        errors["confirm_password"] = [PASSWORD_MISMATCH_ERROR]
+    if errors:
+        return show(values, errors, 400)
+
+    # Hash first (slow on purpose), then one transaction: use up the code, give the SAME users row its email and
+    # password, and count it for the sign-up limit. "AND email IS NULL" and "AND status = 'active'" make sure
+    # nothing happens twice if two people submit at the same moment (the second updates no rows).
+    password_hash = generate_password_hash(password)
+    try:
+        with db.transaction() as con:
+            used = con.execute(
+                "UPDATE login_setup_codes SET status = 'used', used_at = ? WHERE id = ? AND status = 'active'",
+                (utc_now().strftime(UTC_FORMAT), found["id"]),
+            ).rowcount
+            given = con.execute(
+                "UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND email IS NULL",
+                (values["email"], password_hash, found["student_id"]),
+            ).rowcount
+            if used != 1 or given != 1:
+                raise SetupCodeAlreadyUsed()
+            record_signup_attempt(con, "created", ip)
+    except SetupCodeAlreadyUsed:
+        return show(values, {"code": [SETUP_CODE_WRONG_ERROR]}, 400)
+    except sqlite3.IntegrityError:
+        # The usual reason: someone took this email between the check above and this write.
+        if email_is_taken(values["email"]):
+            record_email_taken()
+            return show(values, {"email": [SETUP_EMAIL_TAKEN_ERROR]}, 400)
+        raise
+
+    # Logged in straight away, like sign-up (until the browser closes).
+    start_logged_in_session(found["student_id"], remember=False)
+    flash(f"Welcome, {found['first_name']}. This account now has its own login.")
+    return redirect(url_for("account"))
+
+
+def can_stop_managing(parent_id, student_id):
+    """True if removing this parent's link still leaves the child reachable: they have their own login,
+    or another parent with an active link. (The database refuses the rest with parent_students_keep_last_parent.)"""
+    student = db.query("SELECT email FROM users WHERE id = ?", (student_id,), one=True)
+    if student["email"] is not None:
+        return True
+    other = db.query(
+        "SELECT 1 FROM parent_students WHERE student_id = ? AND parent_id <> ? AND status = 'active'",
+        (student_id, parent_id),
+        one=True,
+    )
+    return other is not None
+
+
+@app.route("/students/<int:student_id>/stop-managing", methods=["GET", "POST"])
+@role_required("parent")
+def stop_managing(student_id):
+    # can_act_for is True only for a child this parent is actively linked to; anything else is a 404.
+    if not can_act_for(student_id):
+        abort(404)
+    student = db.query("SELECT first_name, last_name FROM users WHERE id = ?", (student_id,), one=True)
+    allowed = can_stop_managing(g.user["id"], student_id)
+
+    def show(error=None, status=200):
+        return render_template(
+            "unlink_confirm.html",
+            heading=f"Stop managing {student['first_name']} {student['last_name']}?",
+            explanation=(
+                f"This account will no longer see or manage {student['first_name']}'s tutoring. "
+                f"{student['first_name']} keeps every session and package. Linking again needs a new link code."
+            ),
+            allowed=allowed, error=error, button="Stop managing",
+            action=url_for("stop_managing", student_id=student_id),
+        ), status
+
+    if request.method == "GET":
+        return show(None if allowed else LAST_PARENT_ERROR)
+    if not allowed:
+        return show(LAST_PARENT_ERROR, 400)
+
+    try:
+        with db.transaction() as con:
+            con.execute(
+                "UPDATE parent_students SET status = 'removed' WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+                (g.user["id"], student_id),
+            )
+    except sqlite3.IntegrityError:
+        # The other parent left a moment earlier, so the database refused to leave the child unreachable.
+        allowed = False  # show() reads this, so the page no longer offers the button
+        return show(LAST_PARENT_ERROR, 400)
+
+    flash(f"Stopped managing {student['first_name']}.")
+    return redirect(url_for("account"))
+
+
+@app.route("/account/parents/<int:parent_id>/remove", methods=["GET", "POST"])
+@role_required("student")
+def remove_parent(parent_id):
+    # Only a parent actively linked to this student can be removed; any other number is a 404.
+    parent = db.query(
+        """
+        SELECT users.first_name, users.last_name FROM parent_students
+        JOIN users ON users.id = parent_students.parent_id
+        WHERE parent_students.parent_id = ? AND parent_students.student_id = ? AND parent_students.status = 'active'
+        """,
+        (parent_id, g.user["id"]),
+        one=True,
+    )
+    if parent is None:
+        abort(404)
+    name = f"{parent['first_name']} {parent['last_name']}"
+
+    if request.method == "GET":
+        return render_template(
+            "unlink_confirm.html",
+            heading=f"Remove {name}?",
+            explanation=(
+                f"{name} will no longer see or manage tutoring for this account. Every session and package stays here. "
+                "Linking again needs a new link code."
+            ),
+            allowed=True, error=None, button="Remove",
+            action=url_for("remove_parent", parent_id=parent_id),
+        )
+
+    # A student always has a login, so the database never needs to refuse this.
+    with db.transaction() as con:
+        con.execute(
+            "UPDATE parent_students SET status = 'removed' WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+            (parent_id, g.user["id"]),
+        )
+    flash(f"Removed {name}.")
     return redirect(url_for("account"))
 
 

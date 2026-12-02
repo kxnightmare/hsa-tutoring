@@ -21,6 +21,7 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS login_setup_codes;
 DROP TABLE IF EXISTS link_code_failures;
 DROP TABLE IF EXISTS link_codes;
 DROP TABLE IF EXISTS signup_attempts;
@@ -1198,8 +1199,8 @@ END;
 
 
 -- ============================================================
--- signup_attempts: one row each time the sign-up form either creates an account or answers
--- "an account with this email already exists" (milestone 4 follow-up).
+-- signup_attempts: one row each time a sign-up form creates a login, answers "an account with this email
+-- already exists", or is given a wrong setup code (milestone 4 follow-up).
 -- Used for rate limiting: one computer gets at most 10 of these per hour. That stops one computer from
 -- creating piles of accounts, and slows anyone using the sign-up form to check which emails have
 -- accounts down to 10 emails an hour. (The numbers live in Python.)
@@ -1210,8 +1211,9 @@ END;
 CREATE TABLE signup_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
-    -- outcome: 'created' (a new account) or 'email_taken' (the form said the email already has an account).
-    outcome TEXT NOT NULL CHECK (outcome IN ('created', 'email_taken')),
+    -- outcome: 'created' (a new login), 'email_taken' (the form said the email already has an account),
+    -- or 'wrong_code' (a setup code that does not work, typed on the child login setup page).
+    outcome TEXT NOT NULL CHECK (outcome IN ('created', 'email_taken', 'wrong_code')),
 
     -- ip: the same format and rules as failed_logins.ip.
     ip TEXT NOT NULL CHECK (
@@ -1413,4 +1415,97 @@ BEFORE DELETE ON link_code_failures
 FOR EACH ROW WHEN OLD.created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')
 BEGIN
     SELECT RAISE(ABORT, 'Link code failures less than a day old are never deleted.');
+END;
+
+
+-- ============================================================
+-- login_setup_codes: one-time codes that let a child with no login set up their own (milestone 4 follow-up).
+-- Budom's decisions: the parent makes the code, and the child types it with their own email and their own
+-- password, so the parent never knows the child's password. The child keeps the same users row (same id),
+-- so every session, package, and answer stays theirs. The parent stays linked afterwards.
+-- Same safety as link_codes: only the scrambled code is stored, it works once, for 24 hours.
+-- ============================================================
+
+CREATE TABLE login_setup_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- The child the code sets up a login for, and the parent who made it.
+    student_id INTEGER NOT NULL REFERENCES users(id),
+    created_by INTEGER NOT NULL REFERENCES users(id),
+
+    -- The SHA-256 scramble of the code (auth.hash_link_code), never the code itself.
+    code_hash TEXT NOT NULL UNIQUE CHECK (length(code_hash) = 64 AND NOT (code_hash GLOB '*[^0-9a-f]*')),
+
+    -- 'active' can be used (until expires_at), 'used' set up the login, 'cancelled' was replaced or called off.
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'used', 'cancelled')),
+
+    expires_at TEXT NOT NULL CHECK (expires_at IS strftime('%Y-%m-%dT%H:%M:%SZ', expires_at)),
+
+    -- When the child used it. Empty until then.
+    used_at TEXT CHECK (used_at IS NULL OR used_at IS strftime('%Y-%m-%dT%H:%M:%SZ', used_at)),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- A used code says when; any other code does not.
+    CHECK ((status = 'used') = (used_at IS NOT NULL)),
+    CHECK (expires_at > created_at)
+);
+
+-- At most one active setup code per child. Making a new one cancels the old one first (in app.py).
+CREATE UNIQUE INDEX login_setup_codes_one_active_per_student ON login_setup_codes (student_id) WHERE status = 'active';
+
+-- Only a parent with an ACTIVE link can make a setup code, and only for a child who has no login yet.
+CREATE TRIGGER login_setup_codes_who_can_create
+BEFORE INSERT ON login_setup_codes
+FOR EACH ROW WHEN NOT (
+    (SELECT role FROM users WHERE id = NEW.student_id) IS 'student'
+    AND (SELECT email FROM users WHERE id = NEW.student_id) IS NULL
+    AND (SELECT role FROM users WHERE id = NEW.created_by) IS 'parent'
+    AND EXISTS (
+        SELECT 1 FROM parent_students
+        WHERE parent_id = NEW.created_by AND student_id = NEW.student_id AND status = 'active'
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Only a linked parent can make a setup code, and only for a child with no login.');
+END;
+
+CREATE TRIGGER login_setup_codes_start_active
+BEFORE INSERT ON login_setup_codes
+FOR EACH ROW WHEN NEW.status IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'A new setup code must start active.');
+END;
+
+CREATE TRIGGER login_setup_codes_details_are_fixed
+BEFORE UPDATE OF student_id, created_by, code_hash, expires_at, created_at ON login_setup_codes
+FOR EACH ROW WHEN NEW.student_id IS NOT OLD.student_id OR NEW.created_by IS NOT OLD.created_by
+    OR NEW.code_hash IS NOT OLD.code_hash OR NEW.expires_at IS NOT OLD.expires_at OR NEW.created_at IS NOT OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'A setup code cannot be changed. Cancel it and make a new one.');
+END;
+
+CREATE TRIGGER login_setup_codes_one_way_status
+BEFORE UPDATE OF status ON login_setup_codes
+FOR EACH ROW WHEN OLD.status IS NOT 'active' AND NEW.status IS NOT OLD.status
+BEGIN
+    SELECT RAISE(ABORT, 'A used or cancelled setup code cannot change again.');
+END;
+
+CREATE TRIGGER login_setup_codes_no_delete
+BEFORE DELETE ON login_setup_codes
+BEGIN
+    SELECT RAISE(ABORT, 'Setup codes are never deleted. Set status to cancelled instead.');
+END;
+
+CREATE TRIGGER login_setup_codes_touch_updated_at
+AFTER UPDATE ON login_setup_codes
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE login_setup_codes SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
 END;
