@@ -1,0 +1,37 @@
+{#
+  signup_account_fields.html: the fields both sign-up forms share (name, email, password twice).
+  It is pulled into signup_student.html and signup_parent.html with {% include %}, so it sees their
+  values and errors. Passwords are never refilled after a failed try: the boxes always start empty.
+#}
+{% from "form_macros.html" import field_errors, described_by %}
+
+<label for="first_name">First name</label>
+<input id="first_name" name="first_name" type="text" value="{{ values.get('first_name', '') }}"
+       autocomplete="given-name" maxlength="100" required{{ described_by(errors, 'first_name') }}>
+{{ field_errors(errors, 'first_name') }}
+
+<label for="last_name">Last name</label>
+<input id="last_name" name="last_name" type="text" value="{{ values.get('last_name', '') }}"
+       autocomplete="family-name" maxlength="100" required{{ described_by(errors, 'last_name') }}>
+{{ field_errors(errors, 'last_name') }}
+
+<label for="email">Email</label>
+<input id="email" name="email" type="email" value="{{ values.get('email', '') }}"
+       autocomplete="email" maxlength="254" required{{ described_by(errors, 'email') }}>
+{{ field_errors(errors, 'email') }}
+{% if errors.get('email') and 'already exists' in errors['email'][0] %}
+    <p class="form-hint"><a href="{{ url_for('login') }}">Go to the login page</a></p>
+{% endif %}
+
+{# autocomplete="new-password" lets password managers offer to create and save a strong password. #}
+<label for="password">Password</label>
+<p class="form-hint" id="password-rules">At least 10 characters, with at least one number and one symbol (like ! or #).</p>
+<input id="password" name="password" type="password" autocomplete="new-password"
+       minlength="10" maxlength="1000" required aria-describedby="password-rules{% if errors.get('password') %} password-errors{% endif %}"
+       {%- if errors.get('password') %} aria-invalid="true"{% endif %}>
+{{ field_errors(errors, 'password') }}
+
+<label for="confirm_password">Confirm password</label>
+<input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password"
+       maxlength="1000" required{{ described_by(errors, 'confirm_password') }}>
+{{ field_errors(errors, 'confirm_password') }}

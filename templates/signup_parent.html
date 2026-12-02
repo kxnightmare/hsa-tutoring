@@ -1,0 +1,27 @@
+{#
+  signup_parent.html: a parent or guardian creates their own account.
+  Children are added in the welcome step right after, so this form only asks about the parent.
+  Receives: values (what was typed) and errors (messages per field).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Parent sign-up | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Parent or guardian sign-up</h1>
+    <p class="muted">Children are added in the next step. One account covers all of them.</p>
+
+    {% if errors %}
+        <p class="form-error" role="alert">Some fields need fixing. Details are below each one.</p>
+    {% endif %}
+
+    <form class="auth-form" method="post" action="{{ url_for('signup_parent') }}" novalidate>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        {% include "signup_account_fields.html" %}
+
+        <button type="submit">Create account</button>
+    </form>
+
+    <p class="muted"><a href="{{ url_for('signup') }}">Back</a></p>
+{% endblock %}

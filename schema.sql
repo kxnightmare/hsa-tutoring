@@ -21,6 +21,11 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS failed_logins;
+DROP TABLE IF EXISTS student_intake_subjects;
+DROP TABLE IF EXISTS student_intake;
+DROP TABLE IF EXISTS student_profiles;
+DROP TABLE IF EXISTS parent_students;
 DROP TABLE IF EXISTS reviews;
 DROP TABLE IF EXISTS sessions;
 DROP TABLE IF EXISTS purchases;
@@ -34,8 +39,10 @@ DROP TABLE IF EXISTS users;
 
 
 -- ============================================================
--- users: every person who can log in (students, tutors, and admins).
+-- users: every account (students, parents, tutors, and admins).
 -- Tutor-only details (bio, subjects, photo) live in tutor_profiles below.
+-- Most rows can log in. The one exception is a child added by a parent: that child has no email or
+-- password, and the parent logs in for them (see parent_students below).
 -- ============================================================
 
 CREATE TABLE users (
@@ -44,8 +51,9 @@ CREATE TABLE users (
     -- so an id always points to the same person (important for CRM syncs).
     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
-    -- role: what kind of account this is. CHECK only allows these three exact lowercase values.
-    role TEXT NOT NULL CHECK (role IN ('student', 'tutor', 'admin')),
+    -- role: what kind of account this is. CHECK only allows these four exact lowercase values.
+    -- 'parent' is a parent or guardian who manages one or more children's accounts (milestone 4).
+    role TEXT NOT NULL CHECK (role IN ('student', 'parent', 'tutor', 'admin')),
 
     -- Names. NOT NULL alone still allows '' (an empty string), so the CHECK also requires:
     --   name = trim(name)          no spaces at the start or end (this also rules out a name that is only spaces)
@@ -64,21 +72,25 @@ CREATE TABLE users (
         AND NOT (last_name GLOB '*[' || char(9, 10, 13) || ']*') AND substr(last_name, 1, 1) NOT IN ('=', '+', '@')
     ),
 
-    -- email: used to log in. UNIQUE means two accounts can never share an email.
+    -- email: used to log in. Empty (NULL) only for a child whose parent logs in for them (see the CHECK at the end).
+    -- UNIQUE means two accounts can never share an email. Empty emails do not count as duplicates of each other.
     -- COLLATE NOCASE makes UNIQUE ignore capital letters, so Alex@x.edu and alex@x.edu count as the same.
     -- The CHECK is a basic shape test, not full validation (Python will validate more carefully):
     --   LIKE '_%@_%._%'           something, then @, then something, a dot, something
     --   instr(email, ' ') = 0     no spaces anywhere
     --   length up to 254          the longest a real email address can be
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (
-        email LIKE '_%@_%._%' AND instr(email, ' ') = 0 AND length(email) <= 254 AND instr(email, char(0)) = 0
-        AND NOT (email GLOB '*[' || char(9, 10, 13) || ']*')
+    -- (Python also lowercases every email first with auth.normalize_email, because NOCASE only covers A to Z.)
+    email TEXT UNIQUE COLLATE NOCASE CHECK (
+        email IS NULL
+        OR (email LIKE '_%@_%._%' AND instr(email, ' ') = 0 AND length(email) <= 254 AND instr(email, char(0)) = 0
+            AND NOT (email GLOB '*[' || char(9, 10, 13) || ']*'))
     ),
 
     -- password_hash: NEVER the real password, only the scrambled version werkzeug produces.
     -- werkzeug hashes always start with 'scrypt:' or 'pbkdf2:'. Requiring that prefix means
     -- a plain-text password can never be saved here by mistake.
-    password_hash TEXT NOT NULL CHECK (password_hash LIKE 'scrypt:%' OR password_hash LIKE 'pbkdf2:%'),
+    -- Empty (NULL) only for a child whose parent logs in for them (see the CHECK at the end).
+    password_hash TEXT CHECK (password_hash IS NULL OR password_hash LIKE 'scrypt:%' OR password_hash LIKE 'pbkdf2:%'),
 
     -- student_number: optional, because tutors and admins do not have one. Capped at 50 characters.
     student_number TEXT CHECK (student_number IS NULL OR (length(student_number) BETWEEN 1 AND 50 AND NOT (student_number GLOB '*[' || char(9, 10, 13) || ']*'))),
@@ -102,7 +114,15 @@ CREATE TABLE users (
     last_login TEXT CHECK (
         last_login IS NULL
         OR last_login IS strftime('%Y-%m-%dT%H:%M:%SZ', last_login)
-    )
+    ),
+
+    -- Login rules for the whole row. A CHECK that compares two columns goes after all the columns.
+    --   (email IS NULL) = (password_hash IS NULL)   an account has BOTH an email and a password, or NEITHER.
+    --                                               Half a login (an email with no password) is never allowed.
+    --   email IS NOT NULL OR role = 'student'       only a student can be login-free (a child a parent manages).
+    --                                               Parents, tutors, and admins always log in themselves.
+    CHECK ((email IS NULL) = (password_hash IS NULL)),
+    CHECK (email IS NOT NULL OR role = 'student')
 );
 
 -- A TRIGGER is a small rule the database runs automatically when something happens to a table.
@@ -133,6 +153,191 @@ FOR EACH ROW WHEN OLD.role = 'tutor' AND NEW.role <> 'tutor'
     AND EXISTS (SELECT 1 FROM tutor_profiles WHERE user_id = OLD.id)
 BEGIN
     SELECT RAISE(ABORT, 'This user has a tutor profile, so their role must stay tutor.');
+END;
+
+-- The same idea for families: a parent linked to a child must stay a parent,
+-- and a child linked to a parent must stay a student. Otherwise the link would point at the wrong kind of account.
+CREATE TRIGGER users_keep_family_roles
+BEFORE UPDATE OF role ON users
+FOR EACH ROW WHEN NEW.role IS NOT OLD.role AND (
+    (OLD.role = 'parent' AND EXISTS (SELECT 1 FROM parent_students WHERE parent_id = OLD.id))
+    OR (OLD.role = 'student' AND EXISTS (SELECT 1 FROM parent_students WHERE student_id = OLD.id))
+)
+BEGIN
+    SELECT RAISE(ABORT, 'This user is part of a parent and child link, so their role cannot change.');
+END;
+
+
+-- ============================================================
+-- parent_students: which parent manages which child (milestone 4).
+-- One parent can have several children (siblings), and a child could later have two parents.
+-- Sessions, purchases, and reviews still belong to the CHILD, so the booking rules do not change.
+-- ============================================================
+
+CREATE TABLE parent_students (
+    -- The parent. Must be a real user (the triggers below also require role 'parent').
+    parent_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- The child. Must be a real user (the triggers below also require role 'student').
+    student_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- 'active' while the parent manages this child, 'removed' after the link ends. Rows are never deleted.
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- Nobody can be their own parent.
+    CHECK (parent_id <> student_id),
+
+    -- The same parent + child pair can only appear once.
+    PRIMARY KEY (parent_id, student_id)
+);
+
+-- A link must join a parent account to a student account.
+-- The || ':' || trick checks both roles in one comparison, like 'parent:student'.
+CREATE TRIGGER parent_students_roles_insert
+BEFORE INSERT ON parent_students
+FOR EACH ROW WHEN
+    (SELECT role FROM users WHERE id = NEW.parent_id) || ':' || (SELECT role FROM users WHERE id = NEW.student_id)
+    IS NOT 'parent:student'
+BEGIN
+    SELECT RAISE(ABORT, 'A parent link must join a parent account to a student account.');
+END;
+
+-- A link cannot be moved to a different parent or child after it is made. End it and make a new one instead.
+CREATE TRIGGER parent_students_link_is_fixed
+BEFORE UPDATE OF parent_id, student_id ON parent_students
+FOR EACH ROW WHEN NEW.parent_id IS NOT OLD.parent_id OR NEW.student_id IS NOT OLD.student_id
+BEGIN
+    SELECT RAISE(ABORT, 'A parent link cannot be moved. Set status to removed and add a new link.');
+END;
+
+-- A child with no login of their own can only be reached through a parent.
+-- Removing that child's last active parent link would lock the account away from everyone, so it is refused.
+CREATE TRIGGER parent_students_keep_last_parent
+BEFORE UPDATE OF status ON parent_students
+FOR EACH ROW WHEN OLD.status = 'active' AND NEW.status = 'removed'
+    AND (SELECT email FROM users WHERE id = OLD.student_id) IS NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM parent_students
+        WHERE student_id = OLD.student_id AND status = 'active' AND parent_id <> OLD.parent_id
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'This child has no login, so their last parent link cannot be removed.');
+END;
+
+CREATE TRIGGER parent_students_no_delete
+BEFORE DELETE ON parent_students
+BEGIN
+    SELECT RAISE(ABORT, 'Parent links are never deleted. Set status to removed instead.');
+END;
+
+CREATE TRIGGER parent_students_touch_updated_at
+AFTER UPDATE ON parent_students
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE parent_students SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE parent_id = NEW.parent_id AND student_id = NEW.student_id;
+END;
+
+
+-- ============================================================
+-- student_profiles: details that only students have, collected at sign-up (milestone 4).
+-- One row per student. It points back to that student's row in users, the same way tutor_profiles does.
+-- Login details stay in users. Nothing here is ever shown on a public page.
+-- ============================================================
+
+CREATE TABLE student_profiles (
+    -- user_id is both the primary key (one profile per student) and a foreign key to users.id.
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE RESTRICT,
+
+    -- graduation_year: the year the student finishes high school, like 2031.
+    -- The sign-up form only offers this year up to 13 years ahead (a kindergartner starting in the fall
+    -- graduates 13 years later), and that range moves forward on its own every year.
+    -- The database rule is deliberately wider (2000 to 2100): it is a safety net against nonsense like 20031,
+    -- not the real range. A fixed narrow range here would start refusing real kindergartners in a few years.
+    -- typeof(...) = 'integer' refuses text like '2031' or decimals like 2031.5.
+    graduation_year INTEGER NOT NULL CHECK (typeof(graduation_year) = 'integer' AND graduation_year BETWEEN 2000 AND 2100),
+
+    -- A parent or guardian, for a student who signed up on their own and chose to list one.
+    -- All three are optional. A child added by a parent leaves these empty, because the parent's own
+    -- account (linked through parent_students) already holds that information.
+    -- Same rules as names in users: no extra spaces, no tabs or line breaks, no hidden null byte,
+    -- 100 characters at most, and no leading = + @ (CSV injection in admin exports).
+    parent_first_name TEXT CHECK (
+        parent_first_name IS NULL
+        OR (parent_first_name = trim(parent_first_name) AND length(parent_first_name) BETWEEN 1 AND 100 AND instr(parent_first_name, char(0)) = 0
+            AND NOT (parent_first_name GLOB '*[' || char(9, 10, 13) || ']*') AND substr(parent_first_name, 1, 1) NOT IN ('=', '+', '@'))
+    ),
+    parent_last_name TEXT CHECK (
+        parent_last_name IS NULL
+        OR (parent_last_name = trim(parent_last_name) AND length(parent_last_name) BETWEEN 1 AND 100 AND instr(parent_last_name, char(0)) = 0
+            AND NOT (parent_last_name GLOB '*[' || char(9, 10, 13) || ']*') AND substr(parent_last_name, 1, 1) NOT IN ('=', '+', '@'))
+    ),
+
+    -- parent_email: same shape rules as users.email. Python lowercases it first with auth.normalize_email.
+    -- It is NOT a login and NOT unique: two siblings who sign up on their own can list the same parent.
+    parent_email TEXT COLLATE NOCASE CHECK (
+        parent_email IS NULL
+        OR (parent_email LIKE '_%@_%._%' AND instr(parent_email, ' ') = 0 AND length(parent_email) <= 254
+            AND instr(parent_email, char(0)) = 0 AND NOT (parent_email GLOB '*[' || char(9, 10, 13) || ']*'))
+    ),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- A listed parent is all or nothing: first name, last name, and email together, or none of them.
+    -- Half a contact (an email with no name, or a first name only) is not useful to HSA staff.
+    -- (x IS NULL) gives 1 or 0, so the three must all be 1 (none listed) or all be 0 (all listed).
+    CHECK ((parent_first_name IS NULL) = (parent_last_name IS NULL)
+       AND (parent_first_name IS NULL) = (parent_email IS NULL))
+);
+
+-- Only accounts whose role is 'student' may have a student profile (insert and edit, like tutor_profiles).
+CREATE TRIGGER student_profiles_only_students_insert
+BEFORE INSERT ON student_profiles
+FOR EACH ROW WHEN (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'student'
+BEGIN
+    SELECT RAISE(ABORT, 'Only users with role student can have a student profile.');
+END;
+
+CREATE TRIGGER student_profiles_only_students_update
+BEFORE UPDATE OF user_id ON student_profiles
+FOR EACH ROW WHEN (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'student'
+BEGIN
+    SELECT RAISE(ABORT, 'Only users with role student can have a student profile.');
+END;
+
+-- A student who has a profile must stay a student, otherwise a tutor or admin would end up with
+-- a graduation year and onboarding answers.
+CREATE TRIGGER users_keep_student_role
+BEFORE UPDATE OF role ON users
+FOR EACH ROW WHEN OLD.role = 'student' AND NEW.role <> 'student'
+    AND EXISTS (SELECT 1 FROM student_profiles WHERE user_id = OLD.id)
+BEGIN
+    SELECT RAISE(ABORT, 'This user has a student profile, so their role must stay student.');
+END;
+
+CREATE TRIGGER student_profiles_no_delete
+BEFORE DELETE ON student_profiles
+BEGIN
+    SELECT RAISE(ABORT, 'Student profiles are never deleted. Set the user status to deactivated instead.');
+END;
+
+CREATE TRIGGER student_profiles_touch_updated_at
+AFTER UPDATE ON student_profiles
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE student_profiles SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE user_id = NEW.user_id;
 END;
 
 
@@ -794,4 +999,159 @@ AFTER UPDATE ON reviews
 FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
 BEGIN
     UPDATE reviews SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
+END;
+
+
+-- ============================================================
+-- student_intake: the answers to the short multiple-choice welcome step after sign-up (milestone 4).
+-- One row per student. A student can redo the welcome step later, which updates this row.
+-- These answers are saved so a later feature can suggest matching tutors.
+-- ============================================================
+
+CREATE TABLE student_intake (
+    -- Points at student_profiles (not users), so only a student who finished sign-up can have answers.
+    student_id INTEGER PRIMARY KEY REFERENCES student_profiles(user_id) ON DELETE RESTRICT,
+
+    -- "Online, in person, or either?" Stored as short fixed codes; the page shows friendly labels.
+    format_preference TEXT NOT NULL CHECK (format_preference IN ('online', 'in_person', 'either')),
+
+    -- "What is the main goal?" test prep / help with a class / getting ahead / other.
+    goal TEXT NOT NULL CHECK (goal IN ('test_prep', 'class_help', 'getting_ahead', 'other')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+CREATE TRIGGER student_intake_no_delete
+BEFORE DELETE ON student_intake
+BEGIN
+    SELECT RAISE(ABORT, 'Intake answers are never deleted. Update them instead.');
+END;
+
+CREATE TRIGGER student_intake_touch_updated_at
+AFTER UPDATE ON student_intake
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE student_intake SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE student_id = NEW.student_id;
+END;
+
+
+-- ============================================================
+-- student_intake_subjects: which subjects a student picked in the welcome step.
+-- A student can pick several, so this is a link table, the same shape as tutor_subjects.
+-- ============================================================
+
+CREATE TABLE student_intake_subjects (
+    -- The student. Points at student_intake, so subjects can only be saved alongside the other answers.
+    student_id INTEGER NOT NULL REFERENCES student_intake(student_id),
+
+    -- The subject. Points at subjects.
+    subject_id INTEGER NOT NULL REFERENCES subjects(id),
+
+    -- 'active' while picked, 'removed' if the student unpicks it when redoing the welcome step. Never deleted.
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed')),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- The same student + subject pair can only appear once.
+    PRIMARY KEY (student_id, subject_id)
+);
+
+-- A retired subject (like Latin in the seed data) cannot be newly picked, or picked again after being removed.
+CREATE TRIGGER student_intake_subjects_active_subject_insert
+BEFORE INSERT ON student_intake_subjects
+FOR EACH ROW WHEN (SELECT status FROM subjects WHERE id = NEW.subject_id) IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'Students can only pick active subjects.');
+END;
+
+CREATE TRIGGER student_intake_subjects_active_subject_repick
+BEFORE UPDATE OF status ON student_intake_subjects
+FOR EACH ROW WHEN OLD.status = 'removed' AND NEW.status = 'active'
+    AND (SELECT status FROM subjects WHERE id = NEW.subject_id) IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'Students can only pick active subjects.');
+END;
+
+-- A pick cannot be moved to a different student or subject. Remove it and add a new one instead.
+CREATE TRIGGER student_intake_subjects_pick_is_fixed
+BEFORE UPDATE OF student_id, subject_id ON student_intake_subjects
+FOR EACH ROW WHEN NEW.student_id IS NOT OLD.student_id OR NEW.subject_id IS NOT OLD.subject_id
+BEGIN
+    SELECT RAISE(ABORT, 'A subject pick cannot be moved. Set status to removed and add a new one.');
+END;
+
+CREATE TRIGGER student_intake_subjects_no_delete
+BEFORE DELETE ON student_intake_subjects
+BEGIN
+    SELECT RAISE(ABORT, 'Subject picks are never deleted. Set status to removed instead.');
+END;
+
+CREATE TRIGGER student_intake_subjects_touch_updated_at
+AFTER UPDATE ON student_intake_subjects
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE student_intake_subjects SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE student_id = NEW.student_id AND subject_id = NEW.subject_id;
+END;
+
+
+-- ============================================================
+-- failed_logins: one row for every wrong email or password typed on the login page (milestone 4).
+-- Used for rate limiting: after 5 failures for the same email within 15 minutes, the login page
+-- refuses to check any more passwords for that email until the oldest failure is 15 minutes old.
+-- This stops someone from guessing passwords over and over. (The 5 and 15 live in Python, so they
+-- can be tuned without rebuilding the database.)
+-- This table is never shown on any page. It is not linked to users on purpose: it also records emails
+-- that have no account, and the lockout must behave the same for both, so it reveals nothing.
+-- ============================================================
+
+CREATE TABLE failed_logins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- email: exactly what was typed, after auth.normalize_email (trimmed, lowercased).
+    -- It does NOT have to belong to a real account, so there is no email-shape rule and no foreign key.
+    -- Still capped and cleaned like other text, because an attacker controls this value:
+    --   1 to 254 characters, no hidden null byte, no tabs or line breaks (they would break a CSV export).
+    email TEXT NOT NULL COLLATE NOCASE CHECK (
+        length(email) BETWEEN 1 AND 254 AND instr(email, char(0)) = 0
+        AND NOT (email GLOB '*[' || char(9, 10, 13) || ']*')
+    ),
+
+    -- created_at is the moment of the failed attempt. The lockout counts rows newer than 15 minutes ago.
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    -- updated_at exists because every table has one (project rule 2). A failed login is a fact about
+    -- the past and is never edited, so it always equals created_at.
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+-- An index is like a book's index: it lets the database jump straight to one email's recent failures
+-- instead of reading every row. The lockout check runs on every login, so this keeps it fast as the table grows.
+CREATE INDEX failed_logins_by_email_and_time ON failed_logins (email, created_at);
+
+-- Failed logins are a record of what happened, so they can never be edited.
+-- Otherwise someone with database access could quietly reset a lockout by changing the times.
+CREATE TRIGGER failed_logins_no_update
+BEFORE UPDATE ON failed_logins
+BEGIN
+    SELECT RAISE(ABORT, 'Failed logins are a record and are never edited.');
+END;
+
+CREATE TRIGGER failed_logins_no_delete
+BEFORE DELETE ON failed_logins
+BEGIN
+    SELECT RAISE(ABORT, 'Failed logins are never deleted.');
 END;

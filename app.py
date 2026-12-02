@@ -4,8 +4,17 @@
 # os reads environment variables (settings that live outside the code, like the secret key).
 import os
 
+# secrets makes truly random values (used once below for a throwaway password).
+import secrets
+
+# sqlite3 is imported here only to recognize its IntegrityError (a write the database refused).
+import sqlite3
+
 # datetime and timezone read the UTC times stored in the database.
 from datetime import datetime, timedelta, timezone
+
+# wraps keeps a decorated page function's real name, so url_for("account") still finds it after wrapping.
+from functools import wraps
 
 # ZoneInfo knows Boston's time zone rules, including daylight saving time (built into Python).
 from zoneinfo import ZoneInfo
@@ -14,11 +23,38 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 # Flask is the web framework. render_template turns a Jinja HTML template into a finished page.
-# request holds everything about the current visit, including the ?key=value part of the URL (request.args).
-from flask import Flask, abort, render_template, request
+# request holds everything about the current visit, including the ?key=value part of the URL (request.args)
+# and submitted form fields (request.form).
+# session is the signed login cookie. g is a per-request scratch pad (g.user holds who is logged in).
+# redirect sends the browser to another page, and url_for builds that page's address from its function name.
+# flash saves a one-time message (like "Saved Sofia.") that the next page shows once.
+from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
+
+# werkzeug comes with Flask. check_password_hash scrambles a typed password the same way the stored hash
+# was made and compares the two. generate_password_hash makes a hash (used once below for timing).
+from werkzeug.security import check_password_hash, generate_password_hash
+
+# CSRFProtect (from Flask-WTF) checks a secret token on every form submission.
+# CSRF ("cross-site request forgery") is when another website tricks a logged-in visitor's browser
+# into submitting a form here. The browser sends the login cookie automatically, so without a token
+# the site could not tell a real click from a forged one.
+from flask_wtf.csrf import CSRFError, CSRFProtect
 
 # db is the project's own file, db.py: the one place the website opens the database.
 import db
+
+# auth.py holds the account rules: one standard form for emails, the check for safe "next" addresses,
+# and the sign-up checks (names, emails, passwords, graduation years).
+from auth import (
+    MAX_EMAIL_LENGTH,
+    MAX_PASSWORD_LENGTH,
+    email_problem,
+    graduation_years,
+    is_safe_next,
+    name_problem,
+    normalize_email,
+    password_problems,
+)
 
 # Read .env now, before anything below tries to use SECRET_KEY.
 load_dotenv()
@@ -44,6 +80,28 @@ app.config["DATABASE"] = os.environ.get(
 
 # Hook db.py into the app: closes the database after each request and adds the "flask init-db" command.
 db.init_app(app)
+
+# Turn on CSRF protection for the whole site. From now on, every POST, PUT, PATCH, or DELETE request
+# must carry a valid csrf_token, or Flask answers 400 Bad Request before the route even runs.
+# GET requests (like the /tutors search form) are not checked, because GET pages must never change data.
+# Forms add the token with one hidden field: <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+csrf = CSRFProtect(app)
+
+# --- Login cookie settings ---
+# HttpOnly: page scripts cannot read the login cookie, so an injected script cannot steal it. (Flask's default,
+# written out so it is never switched off by accident.)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+
+# SameSite=Lax: the browser does not send the login cookie along with forms submitted from OTHER websites.
+# This is a second layer of protection against CSRF, on top of the tokens.
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+# Secure: the cookie only travels over https (encrypted). The laptop runs plain http, where a Secure cookie
+# would never be sent back and login would silently fail, so this is switched on from .env on a real server.
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE") == "1"
+
+# How long "Keep me signed in" lasts. Without that box ticked, the login ends when the browser closes.
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
 
 # A "route" connects a URL to a Python function.
@@ -502,3 +560,862 @@ def tutor_profile(tutor_id):
         open_days=group_slots_by_day(slot_rows),
         availability_days=AVAILABILITY_DAYS,
     )
+
+
+# ============================================================
+# Accounts and login (milestone 4)
+# ============================================================
+
+# Rate limiting: after MAX_FAILED_LOGINS wrong tries for one email within LOCKOUT_MINUTES,
+# the login page stops checking passwords for that email until the oldest failure is old enough.
+MAX_FAILED_LOGINS = 5
+LOCKOUT_MINUTES = 15
+
+# One message for every kind of failed login: unknown email, wrong password, or a deactivated account.
+# A more specific message ("no account with that email") would let anyone test which emails are customers.
+LOGIN_ERROR = "Email or password is incorrect."
+LOCKOUT_ERROR = f"Too many attempts. Try again in {LOCKOUT_MINUTES} minutes."
+MISSING_FIELDS_ERROR = "Enter an email and a password."
+
+# MAX_PASSWORD_LENGTH and MAX_EMAIL_LENGTH come from auth.py, so login and sign-up always use the same limits.
+# Passwords longer than the limit are refused without hashing: hashing is slow on purpose, so hashing
+# a huge "password" (megabytes of text) over and over could tie up the server.
+
+# Statuses that can log in. 'inactive' means taking a break, so those accounts can still sign in and look
+# around. 'deactivated' is the real block.
+LOGIN_STATUSES = ("active", "inactive")
+
+# A hash of a random password nobody knows. When the email has no account, the typed password is still
+# checked against this, so the page takes the same time to answer either way. Without it, a fast answer
+# would give away "this email has no account", even with the same error message.
+DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(32))
+
+# The failed-login count for one email since a cutoff time (uses the failed_logins_by_email_and_time index).
+RECENT_FAILURES_SQL = "SELECT count(*) AS n FROM failed_logins WHERE email = ? AND created_at > ?"
+
+
+@app.before_request
+def load_logged_in_user():
+    """Before every request, look up who is logged in and put them on g.user (or None)."""
+    # Start every request as "nobody", then fill it in only if everything checks out.
+    g.user = None
+
+    # The signed cookie only ever holds the user id. Flask has already checked the signature,
+    # so an edited cookie arrives here as an empty session.
+    user_id = session.get("user_id")
+    if user_id is None:
+        return
+
+    # A real id is always a whole number that fits in SQLite. Anything else (text, a list, a number too
+    # big for SQLite) could only come from a forged cookie, and would crash the query below, so it is thrown away.
+    # type(...) is int also refuses True and False, which Python otherwise treats as 1 and 0.
+    if type(user_id) is not int or not 1 <= user_id <= SQLITE_MAX_INTEGER:
+        session.clear()
+        return
+
+    # Look the account up fresh on EVERY request, instead of trusting details saved in the cookie.
+    # So a deactivated account is logged out on its very next click, not when the cookie expires.
+    # "email IS NOT NULL" makes sure a child with no login of their own can never be a logged-in user.
+    user = db.query(
+        "SELECT id, role, first_name FROM users WHERE id = ? AND status IN (?, ?) AND email IS NOT NULL",
+        (user_id, *LOGIN_STATUSES),
+        one=True,
+    )
+
+    if user is None:
+        # The account is gone, deactivated, or the id is junk: throw the whole cookie away.
+        session.clear()
+        return
+
+    g.user = user
+
+
+def start_logged_in_session(user_id, remember):
+    """Log this account in: used by the login page and by sign-up, so both work exactly the same way."""
+    # Wipe whatever was in the session first. If an attacker planted a session in this browser
+    # before login ("session fixation"), it does not survive into the logged-in session.
+    session.clear()
+    session["user_id"] = user_id
+
+    # permanent = True keeps the cookie for PERMANENT_SESSION_LIFETIME (30 days).
+    # permanent = False makes it a "browser session" cookie that disappears when the browser closes.
+    session.permanent = remember
+
+    # Record the login time for the admin CRM's "last login" column.
+    db.execute("UPDATE users SET last_login = ? WHERE id = ?", (utc_now().strftime(UTC_FORMAT), user_id))
+
+
+def landing_page(user):
+    """Where someone goes right after logging in, when no safe "next" page was given."""
+    # Students and parents are here to find a tutor. Tutors and admins go home until their own
+    # pages exist (milestones 7 and 8).
+    if user["role"] in ("student", "parent"):
+        return url_for("tutors")
+    return url_for("index")
+
+
+def render_login(error=None, email="", next_url="", status=200):
+    """Show the login page, optionally with an error, keeping the typed email (never the password)."""
+    return render_template("login.html", error=error, email=email, next_url=next_url), status
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    # The page this person was trying to reach, if any. It is only ever used after passing is_safe_next.
+    # On GET it comes from the URL (?next=...). On POST it rides along in a hidden form field.
+    next_url = request.values.get("next", "")
+    if not is_safe_next(next_url):
+        next_url = ""
+
+    # Already logged in: nothing to do here.
+    if g.user:
+        return redirect(next_url or landing_page(g.user))
+
+    # GET: just show the empty form.
+    if request.method == "GET":
+        return render_login(next_url=next_url)
+
+    # --- POST: someone submitted the form. (CSRFProtect already checked the token before this line.) ---
+    # .get(..., "") gives an empty string instead of crashing if a field is missing entirely.
+    email = normalize_email(request.form.get("email", ""))
+    password = request.form.get("password", "")
+
+    # A checkbox only appears in the form data when it is ticked.
+    remember = request.form.get("remember") == "on"
+
+    # Both fields are required. Nothing is recorded as a failure: this is a typo, not a guess.
+    if not email or not password:
+        return render_login(MISSING_FIELDS_ERROR, email, next_url, 400)
+
+    # Input no real account could ever have (too long, or hidden control characters) gets the normal
+    # error straight away. It is not recorded, because failed_logins refuses such values on purpose.
+    if (
+        len(email) > MAX_EMAIL_LENGTH
+        or len(password) > MAX_PASSWORD_LENGTH
+        or any(ord(character) < 32 for character in email)
+    ):
+        return render_login(LOGIN_ERROR, "", next_url, 401)
+
+    # Rate limiting: count this email's failures in the last LOCKOUT_MINUTES.
+    # The cutoff time is worked out in Python with utc_now(), so tests can move the clock.
+    cutoff = (utc_now() - timedelta(minutes=LOCKOUT_MINUTES)).strftime(UTC_FORMAT)
+    recent_failures = db.query(RECENT_FAILURES_SQL, (email, cutoff), one=True)["n"]
+    if recent_failures >= MAX_FAILED_LOGINS:
+        # Locked: the password is not even checked, so guessing gets nowhere. Nothing new is recorded,
+        # so the lock ends LOCKOUT_MINUTES after the failures, instead of being stretched by every try.
+        # This happens the same way for emails with and without an account, so it reveals nothing.
+        # 429 is the standard "Too Many Requests" status.
+        return render_login(LOCKOUT_ERROR, email, next_url, 429)
+
+    # Find the account. Only the columns needed here are selected.
+    # Children with no login have an empty (NULL) email, and NULL never equals anything, so they never match.
+    user = db.query(
+        "SELECT id, role, password_hash, status FROM users WHERE email = ?",
+        (email,),
+        one=True,
+    )
+
+    # Check the password. With no account, check against the dummy hash anyway, so the answer
+    # takes the same time and timing cannot reveal whether the email exists.
+    stored_hash = user["password_hash"] if user else DUMMY_PASSWORD_HASH
+    password_matches = check_password_hash(stored_hash, password)
+
+    # Success needs all three: a real account, the right password, and a status that may log in.
+    if not (user and password_matches and user["status"] in LOGIN_STATUSES):
+        # Record the failure, then show the one shared error message.
+        # The time comes from utc_now() (not the database's clock) so the lockout count above and this
+        # record always agree, and tests can move the clock.
+        now_text = utc_now().strftime(UTC_FORMAT)
+        db.execute(
+            "INSERT INTO failed_logins (email, created_at, updated_at) VALUES (?, ?, ?)",
+            (email, now_text, now_text),
+        )
+        return render_login(LOGIN_ERROR, email, next_url, 401)
+
+    # --- Logged in ---
+    start_logged_in_session(user["id"], remember)
+
+    # Back to the page they were trying to reach (already checked as safe), or the normal landing page.
+    return redirect(next_url or landing_page(user))
+
+
+# A form submitted with a missing, wrong, or expired CSRF token. Tokens expire after an hour, so a login
+# page left open too long ends up here. The request is still refused (400), but with a friendly page
+# instead of a bare "Bad Request". error.description is not shown, so no internal detail reaches the page.
+@app.errorhandler(CSRFError)
+def form_expired(error):
+    return render_template("form_expired.html"), 400
+
+
+# ============================================================
+# Permissions (milestone 4, step 5): who may see which page, and who may act for which student.
+# ============================================================
+
+def login_required(view):
+    """Decorator: only logged-in people may use this page. Everyone else is sent to the login page.
+
+    Usage, under the @app.route line:
+        @app.route("/account")
+        @login_required
+        def account(): ...
+    """
+    # @wraps(view) copies the original function's name onto the wrapper. Without it, every protected
+    # page would be called "wrapped" and Flask would mix them up.
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if g.user is None:
+            # Remember the page (with its ?query) so login can send them back. full_path always ends
+            # in "?" even with no query, so the stray "?" is trimmed. Only a GET page is remembered:
+            # a form submission cannot be "returned to", and the form would be gone anyway.
+            next_url = request.full_path.rstrip("?")
+            if request.method == "GET" and is_safe_next(next_url):
+                return redirect(url_for("login", next=next_url))
+            return redirect(url_for("login"))
+        # Logged in: run the real page.
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def role_required(*roles):
+    """Decorator: only logged-in people with one of these roles may use this page.
+
+    Usage:
+        @app.route("/admin")
+        @role_required("admin")
+        def admin_home(): ...
+
+    Not logged in: sent to log in (same as login_required). Logged in with another role: 403 page.
+    """
+    # A decorator that takes its own arguments ("admin") is one layer deeper: role_required("admin")
+    # first builds the real decorator, which then wraps the page function.
+    def decorator(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            if g.user["role"] not in roles:
+                # 403 Forbidden: "logged in, but this page is not for this kind of account".
+                abort(403)
+            return view(*args, **kwargs)
+
+        # login_required goes on the outside, so the "not logged in" case is handled before g.user is read.
+        return login_required(wrapped)
+
+    return decorator
+
+
+# The 403 page. It names no roles and no rules, so it gives nothing away about how the site is set up.
+@app.errorhandler(403)
+def forbidden(error):
+    return render_template("forbidden.html"), 403
+
+
+def can_act_for(student_id):
+    """Return True only if the logged-in person may act for this student (book, cancel, view records).
+
+    Every page that touches one particular student's data must ask this first, and answer 404 if it
+    returns False, so someone changing a number in the address bar learns nothing.
+
+    The rules:
+      - admin:   any student (admins can do everything a student can, from the admin side),
+                 including a deactivated one, so an admin can fix that account.
+      - student: only themselves.
+      - parent:  only children linked to them by an ACTIVE parent_students link.
+      - tutor:   never. Tutors act on their own sessions, which is a separate check (milestone 7).
+      - nobody but an admin acts for a deactivated student.
+    """
+    # Not logged in: no.
+    if g.user is None:
+        return False
+
+    # The id may come from a URL or a form. Only a sensible whole number can be a real student id.
+    # type(...) is int also refuses True/False, which Python otherwise treats as 1 and 0.
+    if type(student_id) is not int or not 1 <= student_id <= SQLITE_MAX_INTEGER:
+        return False
+
+    # The account must exist and must be a student.
+    student = db.query("SELECT id, status FROM users WHERE id = ? AND role = 'student'", (student_id,), one=True)
+    if student is None:
+        return False
+
+    role = g.user["role"]
+
+    if role == "admin":
+        return True
+
+    if student["status"] == "deactivated":
+        return False
+
+    if role == "student":
+        return g.user["id"] == student_id
+
+    if role == "parent":
+        link = db.query(
+            "SELECT 1 FROM parent_students WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+            (g.user["id"], student_id),
+            one=True,
+        )
+        return link is not None
+
+    # Tutors, and any role added later, get no access until a rule is written for them on purpose.
+    return False
+
+
+# Pages for logged-in people show private details. Cache-Control: no-store tells the browser not to keep
+# a copy, so on a shared computer the Back button after logging out cannot bring the page back.
+@app.after_request
+def no_caching_when_logged_in(response):
+    # g.user may not exist if the request failed very early, so getattr gives None in that case.
+    if getattr(g, "user", None) is not None:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# Labels shown on the account page for each role code stored in the database.
+ROLE_LABELS = {"student": "Student", "parent": "Parent or guardian", "tutor": "Tutor", "admin": "Admin"}
+
+
+def account_intake_summary(student_id):
+    """A student's welcome answers as friendly labels for the account page, or None if not answered yet."""
+    values = current_intake(student_id)
+    if not values["format"]:
+        return None
+    names = db.query(
+        """
+        SELECT subjects.name FROM student_intake_subjects
+        JOIN subjects ON subjects.id = student_intake_subjects.subject_id
+        WHERE student_intake_subjects.student_id = ? AND student_intake_subjects.status = 'active'
+        ORDER BY subjects.name
+        """,
+        (student_id,),
+    )
+    return {
+        "subjects": ", ".join(row["name"] for row in names),
+        "format": FORMAT_CHOICES.get(values["format"], values["format"]),
+        "goal": GOAL_CHOICES.get(values["goal"], values["goal"]),
+    }
+
+
+@app.route("/account")
+@login_required
+def account():
+    # The logged-in person's own details. Only named columns, never the password hash.
+    me = db.query(
+        "SELECT id, role, first_name, last_name, email FROM users WHERE id = ?",
+        (g.user["id"],),
+        one=True,
+    )
+
+    # A student's own graduation year (if a profile exists) and welcome answers (if given).
+    profile = None
+    intake = None
+    if me["role"] == "student":
+        profile = db.query("SELECT graduation_year FROM student_profiles WHERE user_id = ?", (me["id"],), one=True)
+        intake = account_intake_summary(me["id"])
+
+    # A parent's children: only ACTIVE links, oldest link first. Each child also passes can_act_for,
+    # so this list can never show a child the parent is not allowed to act for.
+    children = []
+    if me["role"] == "parent":
+        rows = db.query(
+            """
+            SELECT users.id, users.first_name, users.last_name, student_profiles.graduation_year,
+                   student_intake.student_id IS NOT NULL AS has_intake
+            FROM parent_students
+            JOIN users ON users.id = parent_students.student_id
+            LEFT JOIN student_profiles ON student_profiles.user_id = users.id
+            LEFT JOIN student_intake ON student_intake.student_id = users.id
+            WHERE parent_students.parent_id = ? AND parent_students.status = 'active'
+            ORDER BY parent_students.created_at, users.id
+            """,
+            (me["id"],),
+        )
+        children = [row for row in rows if can_act_for(row["id"])]
+
+    return render_template(
+        "account.html",
+        me=me,
+        role_label=ROLE_LABELS.get(me["role"], me["role"]),
+        profile=profile,
+        intake=intake,
+        children=children,
+        can_add_child=me["role"] == "parent" and active_child_count(me["id"]) < MAX_CHILDREN,
+    )
+
+
+# ============================================================
+# Sign-up (milestone 4, step 6)
+#   /signup          choose: "I'm a student" or "I'm a parent or guardian"
+#   /signup/student  a student creates their own account (with an optional parent contact)
+#   /signup/parent   a parent creates their own account (children are added in the welcome step)
+# Every form is checked twice: here in Python (friendly messages), then by the database rules (safety net).
+# ============================================================
+
+# Budom's decision: say plainly when an email is taken, with a way to log in instead.
+# Known gap: this confirms the email has an account. The private fix needs email sending (a later milestone).
+EMAIL_TAKEN_ERROR = "An account with this email already exists. Log in instead."
+PASSWORD_MISMATCH_ERROR = "The two passwords don't match."
+PARENT_CONTACT_ERROR = "Fill in the parent's first name, last name, and email, or leave all three empty."
+PARENT_EMAIL_SAME_ERROR = "The parent's email must be different from the student's email."
+GRADUATION_YEAR_ERROR = "Choose a graduation year from the list."
+
+
+def boston_year():
+    """The current year in Boston (on New Year's Eve evening, UTC is already in the next year)."""
+    return utc_now().astimezone(BOSTON).year
+
+
+def email_is_taken(email):
+    """True if a login account already uses this (normalized) email."""
+    return db.query("SELECT 1 FROM users WHERE email = ?", (email,), one=True) is not None
+
+
+def read_account_fields(form):
+    """Read and check the fields both sign-up forms share: names, email, and the password typed twice.
+
+    Returns (values, password, errors). values holds the cleaned-up text to put back in the form.
+    errors maps a field name to a list of messages. The password is returned separately so it can
+    never end up in values (and so never be sent back to the page).
+    """
+    values = {
+        # strip() removes spaces at the start and end, which the database rules do not allow.
+        "first_name": form.get("first_name", "").strip(),
+        "last_name": form.get("last_name", "").strip(),
+        "email": normalize_email(form.get("email", "")),
+    }
+    password = form.get("password", "")
+    confirm = form.get("confirm_password", "")
+    errors = {}
+
+    for field, label in [("first_name", "First name"), ("last_name", "Last name")]:
+        problem = name_problem(values[field], label)
+        if problem:
+            errors[field] = [problem]
+
+    problem = email_problem(values["email"])
+    if problem:
+        errors["email"] = [problem]
+    elif email_is_taken(values["email"]):
+        errors["email"] = [EMAIL_TAKEN_ERROR]
+
+    problems = password_problems(password)
+    if problems:
+        errors["password"] = problems
+    if password != confirm:
+        errors["confirm_password"] = [PASSWORD_MISMATCH_ERROR]
+
+    return values, password, errors
+
+
+def create_account(role, values, password, extra_writes=None):
+    """Create a login account (plus any extra rows) in ONE transaction, and return the new user id.
+
+    extra_writes is an optional function that receives (con, user_id) and writes more rows, like the
+    student profile. If anything fails, nothing is saved. Returns None if the email was taken in the
+    meantime (two sign-ups at the same moment), so the form can say so.
+    """
+    # Hash before opening the transaction: hashing is slow on purpose, and the database should not wait on it.
+    password_hash = generate_password_hash(password)
+    try:
+        with db.transaction() as con:
+            user_id = con.execute(
+                "INSERT INTO users (role, first_name, last_name, email, password_hash) VALUES (?, ?, ?, ?, ?)",
+                (role, values["first_name"], values["last_name"], values["email"], password_hash),
+            ).lastrowid
+            if extra_writes:
+                extra_writes(con, user_id)
+    except sqlite3.IntegrityError:
+        # The usual reason: someone signed up with this email between the check above and this write.
+        if email_is_taken(values["email"]):
+            return None
+        # Any other refusal means the Python checks missed something the database caught.
+        # Let it crash loudly (a 500 page with no details) so the tests and logs show the gap.
+        raise
+    return user_id
+
+
+@app.route("/signup")
+def signup():
+    # Already logged in: no second account from the same browser session.
+    if g.user:
+        return redirect(landing_page(g.user))
+    return render_template("signup.html")
+
+
+@app.route("/signup/student", methods=["GET", "POST"])
+def signup_student():
+    if g.user:
+        return redirect(landing_page(g.user))
+
+    years = graduation_years(boston_year())
+
+    if request.method == "GET":
+        return render_template("signup_student.html", values={}, errors={}, years=years)
+
+    values, password, errors = read_account_fields(request.form)
+
+    # Graduation year: the form sends text, so it is turned into a number and must be one of the offered years.
+    year_text = request.form.get("graduation_year", "").strip()
+    values["graduation_year"] = year_text
+    try:
+        graduation_year = int(year_text)
+    except ValueError:
+        graduation_year = None
+    if graduation_year not in years:
+        errors["graduation_year"] = [GRADUATION_YEAR_ERROR]
+
+    # The optional parent contact: all three fields, or none.
+    for field in ["parent_first_name", "parent_last_name"]:
+        values[field] = request.form.get(field, "").strip()
+    values["parent_email"] = normalize_email(request.form.get("parent_email", ""))
+    parent_fields = [values["parent_first_name"], values["parent_last_name"], values["parent_email"]]
+    has_parent = any(parent_fields)
+    if has_parent:
+        if not all(parent_fields):
+            errors["parent"] = [PARENT_CONTACT_ERROR]
+        else:
+            for field, label in [("parent_first_name", "Parent's first name"), ("parent_last_name", "Parent's last name")]:
+                problem = name_problem(values[field], label)
+                if problem:
+                    errors[field] = [problem]
+            problem = email_problem(values["parent_email"])
+            if problem:
+                errors["parent_email"] = [problem]
+            elif values["parent_email"] == values["email"]:
+                errors["parent_email"] = [PARENT_EMAIL_SAME_ERROR]
+
+    if errors:
+        # 400: the form had problems. Everything typed comes back except the passwords.
+        return render_template("signup_student.html", values=values, errors=errors, years=years), 400
+
+    def write_profile(con, user_id):
+        # Empty parent fields are saved as NULL (None), which the database's all-or-nothing rule expects.
+        con.execute(
+            "INSERT INTO student_profiles (user_id, graduation_year, parent_first_name, parent_last_name, parent_email) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                user_id,
+                graduation_year,
+                values["parent_first_name"] if has_parent else None,
+                values["parent_last_name"] if has_parent else None,
+                values["parent_email"] if has_parent else None,
+            ),
+        )
+
+    user_id = create_account("student", values, password, write_profile)
+    if user_id is None:
+        errors["email"] = [EMAIL_TAKEN_ERROR]
+        return render_template("signup_student.html", values=values, errors=errors, years=years), 400
+
+    # Budom's decision: a new account is logged in straight away (until the browser closes).
+    start_logged_in_session(user_id, remember=False)
+    # Next stop: the welcome questions (step 7). They can be skipped.
+    return redirect(url_for("welcome"))
+
+
+@app.route("/signup/parent", methods=["GET", "POST"])
+def signup_parent():
+    if g.user:
+        return redirect(landing_page(g.user))
+
+    if request.method == "GET":
+        return render_template("signup_parent.html", values={}, errors={})
+
+    values, password, errors = read_account_fields(request.form)
+    if errors:
+        return render_template("signup_parent.html", values=values, errors=errors), 400
+
+    user_id = create_account("parent", values, password)
+    if user_id is None:
+        errors["email"] = [EMAIL_TAKEN_ERROR]
+        return render_template("signup_parent.html", values=values, errors=errors), 400
+
+    start_logged_in_session(user_id, remember=False)
+    # Next stop: adding the first child (the parent version of the welcome step).
+    return redirect(url_for("add_child"))
+
+
+# ============================================================
+# The welcome step (milestone 4, step 7)
+#   /welcome                       sends each person to the right place
+#   /students/<id>/welcome         a student's three questions (first time, or changing the answers later)
+#   /children/new                  a parent adds a child: name, graduation year, and that child's answers
+# The child's id is always in the address (Budom's decision), and every page checks can_act_for first.
+# ============================================================
+
+# The answers offered for each question. The keys are the short codes stored in the database
+# (they match the CHECK rules on student_intake). The values are the labels people see.
+FORMAT_CHOICES = {"online": "Online", "in_person": "In person", "either": "Either is fine"}
+GOAL_CHOICES = {
+    "test_prep": "Test prep (SAT, ACT, and similar)",
+    "class_help": "Help with a class",
+    "getting_ahead": "Getting ahead",
+    "other": "Something else",
+}
+
+# A parent can have at most this many active children, so nobody can create thousands of fake child accounts.
+MAX_CHILDREN = 10
+
+SUBJECTS_MISSING_ERROR = "Pick at least one subject."
+SUBJECTS_INVALID_ERROR = "Choose subjects from the list."
+FORMAT_ERROR = "Choose online, in person, or either."
+GOAL_ERROR = "Choose a main goal."
+CHILD_LIMIT_ERROR = f"An account can have at most {MAX_CHILDREN} children. Contact HSA to add more."
+
+
+def active_subjects():
+    """The subjects offered as checkboxes: active ones only, A to Z."""
+    return db.query("SELECT id, name FROM subjects WHERE status = 'active' ORDER BY name")
+
+
+def read_intake_fields(form, subjects):
+    """Read and check the three welcome questions. Returns (values, errors).
+
+    values["subjects"] is a list of subject ids, in the same A to Z order as the checkboxes.
+    Every id must be one of the active subjects on offer: an edited form cannot slip in a retired
+    subject, a made-up id, or text.
+    """
+    offered_ids = [row["id"] for row in subjects]
+    picked = set()
+    invalid = False
+    # getlist returns every value sent for "subjects" (one per ticked checkbox).
+    for text in form.getlist("subjects"):
+        try:
+            subject_id = int(text.strip())
+        except ValueError:
+            invalid = True
+            continue
+        if subject_id in offered_ids:
+            picked.add(subject_id)
+        else:
+            invalid = True
+
+    values = {
+        "subjects": [subject_id for subject_id in offered_ids if subject_id in picked],
+        "format": form.get("format", ""),
+        "goal": form.get("goal", ""),
+    }
+
+    errors = {}
+    if invalid:
+        errors["subjects"] = [SUBJECTS_INVALID_ERROR]
+    elif not values["subjects"]:
+        errors["subjects"] = [SUBJECTS_MISSING_ERROR]
+    if values["format"] not in FORMAT_CHOICES:
+        errors["format"] = [FORMAT_ERROR]
+    if values["goal"] not in GOAL_CHOICES:
+        errors["goal"] = [GOAL_ERROR]
+    return values, errors
+
+
+def save_intake(con, student_id, values):
+    """Save one student's answers inside an open transaction (con), creating or updating them.
+
+    Unpicked subjects are marked 'removed' and re-picked ones become 'active' again: rows are never deleted.
+    """
+    # "Upsert": insert the answers, or if this student already has a row, update it instead.
+    # excluded.goal means "the goal from the row that was just attempted".
+    con.execute(
+        """
+        INSERT INTO student_intake (student_id, format_preference, goal) VALUES (?, ?, ?)
+        ON CONFLICT (student_id) DO UPDATE SET format_preference = excluded.format_preference, goal = excluded.goal
+        """,
+        (student_id, values["format"], values["goal"]),
+    )
+
+    # The subjects this student has picked at any time, with their current status.
+    existing = {
+        row["subject_id"]: row["status"]
+        for row in con.execute(
+            "SELECT subject_id, status FROM student_intake_subjects WHERE student_id = ?", (student_id,)
+        ).fetchall()
+    }
+    picked = set(values["subjects"])
+
+    for subject_id in picked:
+        if subject_id not in existing:
+            con.execute("INSERT INTO student_intake_subjects (student_id, subject_id) VALUES (?, ?)", (student_id, subject_id))
+        elif existing[subject_id] == "removed":
+            con.execute(
+                "UPDATE student_intake_subjects SET status = 'active' WHERE student_id = ? AND subject_id = ?",
+                (student_id, subject_id),
+            )
+
+    for subject_id, status in existing.items():
+        if subject_id not in picked and status == "active":
+            con.execute(
+                "UPDATE student_intake_subjects SET status = 'removed' WHERE student_id = ? AND subject_id = ?",
+                (student_id, subject_id),
+            )
+
+
+def current_intake(student_id):
+    """A student's saved answers in the same shape read_intake_fields returns, or empty answers if none yet."""
+    row = db.query("SELECT format_preference, goal FROM student_intake WHERE student_id = ?", (student_id,), one=True)
+    if row is None:
+        return {"subjects": [], "format": "", "goal": ""}
+    subjects = db.query(
+        "SELECT subject_id FROM student_intake_subjects WHERE student_id = ? AND status = 'active'", (student_id,)
+    )
+    return {
+        "subjects": [r["subject_id"] for r in subjects],
+        "format": row["format_preference"],
+        "goal": row["goal"],
+    }
+
+
+def tutor_search_for(values):
+    """The Find a tutor address filtered to match the answers: the first picked subject, plus the format.
+
+    The directory filters by one subject at a time. "Either" means no format filter.
+    """
+    args = {}
+    if values["subjects"]:
+        args["subject"] = values["subjects"][0]
+    if values["format"] in FORMAT_FILTERS:
+        args["format"] = values["format"]
+    return url_for("tutors", **args)
+
+
+@app.route("/welcome")
+@login_required
+def welcome():
+    # Students answer for themselves. Parents add a child. Tutors and admins have no welcome step.
+    if g.user["role"] == "student":
+        return redirect(url_for("student_welcome", student_id=g.user["id"]))
+    if g.user["role"] == "parent":
+        return redirect(url_for("add_child"))
+    return redirect(url_for("account"))
+
+
+@app.route("/students/<int:student_id>/welcome", methods=["GET", "POST"])
+@login_required
+def student_welcome(student_id):
+    # The same 404 for "no such student" and "not allowed", so changing the number in the address reveals nothing.
+    if not can_act_for(student_id):
+        abort(404)
+
+    # The answers belong to a student profile (made at sign-up). No profile: nothing to attach them to.
+    student = db.query(
+        """
+        SELECT users.id, users.first_name FROM users
+        JOIN student_profiles ON student_profiles.user_id = users.id
+        WHERE users.id = ?
+        """,
+        (student_id,),
+        one=True,
+    )
+    if student is None:
+        abort(404)
+
+    # True when a student answers for themselves; False when a parent (or admin) answers for them.
+    is_self = g.user["id"] == student_id
+    subjects = active_subjects()
+
+    if request.method == "GET":
+        return render_template(
+            "welcome.html", student=student, is_self=is_self, subjects=subjects,
+            values=current_intake(student_id), errors={},
+            format_choices=FORMAT_CHOICES, goal_choices=GOAL_CHOICES,
+        )
+
+    values, errors = read_intake_fields(request.form, subjects)
+    if errors:
+        return render_template(
+            "welcome.html", student=student, is_self=is_self, subjects=subjects,
+            values=values, errors=errors,
+            format_choices=FORMAT_CHOICES, goal_choices=GOAL_CHOICES,
+        ), 400
+
+    with db.transaction() as con:
+        save_intake(con, student_id, values)
+
+    # A student goes straight to matching tutors. A parent goes back to the account page.
+    if is_self:
+        return redirect(tutor_search_for(values))
+    flash(f"Saved the answers for {student['first_name']}.")
+    return redirect(url_for("account"))
+
+
+def active_child_count(parent_id):
+    """How many children this parent is actively linked to (the MAX_CHILDREN cap counts these)."""
+    return db.query(
+        "SELECT count(*) AS n FROM parent_students WHERE parent_id = ? AND status = 'active'", (parent_id,), one=True
+    )["n"]
+
+
+@app.route("/children/new", methods=["GET", "POST"])
+@role_required("parent")
+def add_child():
+    subjects = active_subjects()
+    years = graduation_years(boston_year())
+    at_limit = active_child_count(g.user["id"]) >= MAX_CHILDREN
+
+    def show(values, errors, status=200):
+        return render_template(
+            "child_new.html", values=values, errors=errors, years=years, subjects=subjects,
+            format_choices=FORMAT_CHOICES, goal_choices=GOAL_CHOICES, at_limit=at_limit,
+            limit_message=CHILD_LIMIT_ERROR,
+        ), status
+
+    if request.method == "GET":
+        # Pre-fill the last name with the parent's (Budom's decision). It can be changed.
+        parent = db.query("SELECT last_name FROM users WHERE id = ?", (g.user["id"],), one=True)
+        return show({"last_name": parent["last_name"], "subjects": [], "format": "", "goal": ""}, {})
+
+    if at_limit:
+        return show({"subjects": [], "format": "", "goal": ""}, {"limit": [CHILD_LIMIT_ERROR]}, 400)
+
+    # The child's name and graduation year, checked with the same rules as sign-up.
+    child = {
+        "first_name": request.form.get("first_name", "").strip(),
+        "last_name": request.form.get("last_name", "").strip(),
+    }
+    errors = {}
+    for field, label in [("first_name", "First name"), ("last_name", "Last name")]:
+        problem = name_problem(child[field], label)
+        if problem:
+            errors[field] = [problem]
+
+    year_text = request.form.get("graduation_year", "").strip()
+    try:
+        graduation_year = int(year_text)
+    except ValueError:
+        graduation_year = None
+    if graduation_year not in years:
+        errors["graduation_year"] = [GRADUATION_YEAR_ERROR]
+
+    # The child's three welcome answers.
+    intake, intake_errors = read_intake_fields(request.form, subjects)
+    errors.update(intake_errors)
+
+    values = {**child, **intake, "graduation_year": year_text}
+    if errors:
+        return show(values, errors, 400)
+
+    # Everything for the child in ONE transaction: the account (no email or password), the link to this
+    # parent, the profile, and the answers. If any part fails, no half-made child is left behind.
+    with db.transaction() as con:
+        child_id = con.execute(
+            "INSERT INTO users (role, first_name, last_name) VALUES ('student', ?, ?)",
+            (child["first_name"], child["last_name"]),
+        ).lastrowid
+        con.execute("INSERT INTO parent_students (parent_id, student_id) VALUES (?, ?)", (g.user["id"], child_id))
+        con.execute("INSERT INTO student_profiles (user_id, graduation_year) VALUES (?, ?)", (child_id, graduation_year))
+        save_intake(con, child_id, intake)
+
+    flash(f"Added {child['first_name']}.")
+
+    # Two buttons share this form: "Save and add another child" and "Save and finish".
+    if request.form.get("next_step") == "add_another":
+        return redirect(url_for("add_child"))
+    return redirect(url_for("account"))
+
+
+# Logout only accepts POST (a button in a small form), never a plain link. A link could be triggered by
+# a hidden image on another website and log people out without them clicking anything.
+# Being a POST also means CSRFProtect checks its token.
+@app.route("/logout", methods=["POST"])
+def logout():
+    # Throw away everything in the login cookie.
+    session.clear()
+    return redirect(url_for("index"))

@@ -1,0 +1,59 @@
+{#
+  signup_student.html: a student creates their own account.
+  Receives: values (what was typed, to refill the boxes), errors (messages per field), years (the
+  graduation years on offer: this year up to 13 years ahead).
+#}
+{% extends "layout.html" %}
+{% from "form_macros.html" import field_errors, described_by %}
+
+{% block title %}Student sign-up | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Student sign-up</h1>
+
+    {% if errors %}
+        <p class="form-error" role="alert">Some fields need fixing. Details are below each one.</p>
+    {% endif %}
+
+    <form class="auth-form" method="post" action="{{ url_for('signup_student') }}" novalidate>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        {% include "signup_account_fields.html" %}
+
+        {# The year is a dropdown, so only offered years can be picked. The server checks it again anyway. #}
+        <label for="graduation_year">High school graduation year</label>
+        <select id="graduation_year" name="graduation_year" required{{ described_by(errors, 'graduation_year') }}>
+            <option value="">Choose a year</option>
+            {% for year in years %}
+                <option value="{{ year }}" {% if values.get('graduation_year') == year|string %}selected{% endif %}>{{ year }}</option>
+            {% endfor %}
+        </select>
+        {{ field_errors(errors, 'graduation_year') }}
+
+        {# The optional parent contact. A fieldset groups related boxes under one heading (its legend). #}
+        <fieldset class="optional-group">
+            <legend>Parent or guardian (optional)</legend>
+            <p class="form-hint">Fill in all three, or leave all three empty.</p>
+            {{ field_errors(errors, 'parent') }}
+
+            <label for="parent_first_name">Parent's first name</label>
+            <input id="parent_first_name" name="parent_first_name" type="text" value="{{ values.get('parent_first_name', '') }}"
+                   maxlength="100"{{ described_by(errors, 'parent_first_name') }}>
+            {{ field_errors(errors, 'parent_first_name') }}
+
+            <label for="parent_last_name">Parent's last name</label>
+            <input id="parent_last_name" name="parent_last_name" type="text" value="{{ values.get('parent_last_name', '') }}"
+                   maxlength="100"{{ described_by(errors, 'parent_last_name') }}>
+            {{ field_errors(errors, 'parent_last_name') }}
+
+            <label for="parent_email">Parent's email</label>
+            <input id="parent_email" name="parent_email" type="email" value="{{ values.get('parent_email', '') }}"
+                   maxlength="254"{{ described_by(errors, 'parent_email') }}>
+            {{ field_errors(errors, 'parent_email') }}
+        </fieldset>
+
+        <button type="submit">Create account</button>
+    </form>
+
+    <p class="muted"><a href="{{ url_for('signup') }}">Back</a></p>
+{% endblock %}

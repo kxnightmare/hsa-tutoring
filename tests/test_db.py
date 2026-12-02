@@ -169,5 +169,59 @@ class TestHomePageStillWorks(DbTestCase):
         self.assertEqual(response.status_code, 200)
 
 
+
+class TestTransaction(DbTestCase):
+    """db.transaction(): several writes saved together, or not at all (milestone 4)."""
+
+    def count_users(self):
+        return db.query("SELECT count(*) AS n FROM users", one=True)["n"]
+
+    def test_all_writes_are_saved_together(self):
+        with app.app_context():
+            with db.transaction() as con:
+                user_id = con.execute(INSERT_USER, ("student", "A", "B", "a@x.edu", FAKE_HASH)).lastrowid
+                con.execute("INSERT INTO student_profiles (user_id, graduation_year) VALUES (?, 2030)", (user_id,))
+        # A brand-new connection (a new app context) proves the rows really reached the file.
+        with app.app_context():
+            self.assertEqual(self.count_users(), 1)
+            self.assertEqual(db.query("SELECT count(*) AS n FROM student_profiles", one=True)["n"], 1)
+
+    def test_a_refused_write_undoes_the_earlier_ones(self):
+        with app.app_context():
+            with self.assertRaises(sqlite3.IntegrityError):
+                with db.transaction() as con:
+                    user_id = con.execute(INSERT_USER, ("student", "A", "B", "a@x.edu", FAKE_HASH)).lastrowid
+                    con.execute("INSERT INTO student_profiles (user_id, graduation_year) VALUES (?, 99999)", (user_id,))
+            self.assertEqual(self.count_users(), 0)
+        with app.app_context():
+            self.assertEqual(self.count_users(), 0)
+
+    def test_a_python_error_inside_also_undoes_everything(self):
+        with app.app_context():
+            with self.assertRaises(ZeroDivisionError):
+                with db.transaction() as con:
+                    con.execute(INSERT_USER, ("student", "A", "B", "a@x.edu", FAKE_HASH))
+                    1 / 0
+            self.assertEqual(self.count_users(), 0)
+
+    def test_connection_is_usable_after_a_rollback(self):
+        with app.app_context():
+            with self.assertRaises(sqlite3.IntegrityError):
+                with db.transaction() as con:
+                    con.execute(INSERT_USER, ("nobody", "A", "B", "a@x.edu", FAKE_HASH))
+            db.execute(INSERT_USER, ("student", "A", "B", "a@x.edu", FAKE_HASH))
+            self.assertEqual(self.count_users(), 1)
+
+    def test_a_transaction_inside_a_transaction_is_refused(self):
+        # Nesting would quietly fold one change into another, so it is refused outright.
+        with app.app_context():
+            with self.assertRaises(RuntimeError):
+                with db.transaction() as con:
+                    con.execute(INSERT_USER, ("student", "A", "B", "a@x.edu", FAKE_HASH))
+                    with db.transaction():
+                        pass
+            self.assertEqual(self.count_users(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

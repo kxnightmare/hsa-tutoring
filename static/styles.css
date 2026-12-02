@@ -287,3 +287,254 @@ body {
 .card-link:focus {
     text-decoration: underline;
 }
+
+
+/* ---------- Accounts and login (milestone 4) ---------- */
+
+/* The nav bar lines up its items in a row, so the account area can sit on the far right. */
+.nav {
+    display: flex;
+    align-items: center;
+}
+
+/* The account area (greeting and Log out, or Log in). margin-left: auto pushes it to the right edge. */
+.nav-account {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    color: white;
+}
+
+/* The logout form sits inline in the nav instead of starting a new line. */
+.nav-form {
+    display: inline;
+    margin: 0;
+}
+
+/* The Log out button, styled to look like the other nav links (it is a button only for safety). */
+.nav-button {
+    font: inherit;
+    color: white;
+    background: none;
+    border: 1px solid rgba(255, 255, 255, 0.6);
+    border-radius: 4px;
+    padding: 0.2rem 0.6rem;
+    cursor: pointer;
+}
+
+.nav-button:hover {
+    background: rgba(255, 255, 255, 0.15);
+}
+
+/* The nav-link rule above adds a left margin. Inside the account area the gap handles spacing instead. */
+.nav-account .nav-link {
+    margin-left: 0;
+}
+
+/* Login and sign-up forms: one column of labels and boxes, not too wide to read comfortably. */
+.auth-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    max-width: 360px;
+}
+
+.auth-form input[type="email"],
+.auth-form input[type="password"],
+.auth-form input[type="text"] {
+    font: inherit;
+    padding: 0.5rem;
+    margin-bottom: 0.6rem;
+}
+
+/* The "Keep me signed in" line: the checkbox and its text side by side. */
+.auth-form .checkbox {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin-bottom: 0.6rem;
+}
+
+/* The main button in HSA crimson, matching the filter bar's button. */
+.auth-form button {
+    font: inherit;
+    background: #a51c30;
+    color: white;
+    border: none;
+    border-radius: 4px;
+    padding: 0.55rem 1rem;
+    cursor: pointer;
+    align-self: flex-start;
+}
+
+/* The error box: crimson text on a pale pink background, so it stands out. */
+.form-error {
+    color: #8a1426;
+    background: #fbeaec;
+    border: 1px solid #f1c3ca;
+    border-radius: 6px;
+    padding: 0.6rem 0.8rem;
+    max-width: 360px;
+}
+
+/* The account page's details: labels in bold gray, each value on the line below its label. */
+.account-details dt {
+    font-weight: bold;
+    color: #555;
+    margin-top: 0.75rem;
+}
+
+.account-details dd {
+    margin: 0.15rem 0 0 0;
+}
+
+/* A parent's list of children: no bullets, a little space between names. */
+.child-list {
+    list-style: none;
+    padding: 0;
+}
+
+.child-list li {
+    padding: 0.4rem 0;
+    border-bottom: 1px solid #eee;
+}
+
+/* ---------- Sign-up (milestone 4, step 6) ---------- */
+
+/* The two "who is signing up" choices: side by side on wide screens, stacked on phones. */
+.signup-choices {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 1rem;
+    margin: 1rem 0 1.5rem;
+}
+
+/* Each choice is one big clickable card. */
+.signup-choice {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    padding: 1.25rem;
+    background: white;
+    border: 1px solid #e2e2e2;
+    border-radius: 8px;
+    color: inherit;
+    text-decoration: none;
+}
+
+.signup-choice strong {
+    color: #a51c30;
+    font-size: 1.1rem;
+}
+
+.signup-choice:hover,
+.signup-choice:focus {
+    border-color: #a51c30;
+}
+
+/* Small gray help text under a label, like the password rules. */
+.form-hint {
+    color: #666;
+    font-size: 0.9rem;
+    margin: 0 0 0.3rem;
+}
+
+/* Error messages under one field: crimson, no bullets. */
+.field-errors {
+    list-style: none;
+    padding: 0;
+    margin: -0.4rem 0 0.6rem;
+    color: #8a1426;
+    font-size: 0.9rem;
+}
+
+/* The dropdown matches the text boxes. */
+.auth-form select {
+    font: inherit;
+    padding: 0.45rem;
+    margin-bottom: 0.6rem;
+}
+
+/* The optional parent box: a light border groups the three fields together. */
+.optional-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    border: 1px solid #e2e2e2;
+    border-radius: 8px;
+    padding: 0.75rem 1rem;
+    margin: 0.5rem 0 1rem;
+}
+
+/* ---------- Welcome step (milestone 4, step 7) ---------- */
+
+/* Forms with checkbox grids need more room than the narrow login form. */
+.auth-form.wide {
+    max-width: 640px;
+}
+
+/* Each question is a fieldset: a light box with the question as its legend. */
+.choice-group {
+    border: 1px solid #e2e2e2;
+    border-radius: 8px;
+    padding: 0.75rem 1rem;
+    margin: 0 0 1rem;
+}
+
+.choice-group legend {
+    font-weight: bold;
+    padding: 0 0.3rem;
+}
+
+/* Subject checkboxes in columns that wrap on small screens. */
+.choice-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 0.25rem 1rem;
+}
+
+/* One checkbox or radio button with its label text beside it. */
+.choice {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.2rem 0;
+}
+
+/* Two submit buttons side by side. */
+.button-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+}
+
+/* The second, less important button: outlined instead of filled. */
+.auth-form button.secondary {
+    background: white;
+    color: #a51c30;
+    border: 1px solid #a51c30;
+}
+
+/* One-time messages like "Added Sofia.": green, so they read as good news. */
+.flash {
+    background: #eaf6ec;
+    border: 1px solid #bfe3c5;
+    color: #1d5b2a;
+    border-radius: 6px;
+    padding: 0.6rem 0.8rem;
+}
+
+/* The account page's "finish the welcome questions" reminder. */
+.reminder {
+    background: #fff8e6;
+    border: 1px solid #f0dca8;
+    border-radius: 6px;
+    padding: 0.6rem 0.8rem;
+}
+
+/* The "Change answers" link beside each child, pushed to the right. */
+.child-action {
+    float: right;
+    color: #a51c30;
+}

@@ -261,3 +261,77 @@ Each entry: what I did, current state, what is next, decisions, and my to-dos.
 
 **Next**
 - Milestone 4 (accounts and login), with Budom driving and making the design calls.
+
+---
+
+## 2026-12-01 (Budom and Marcus, milestone 4)
+
+Milestone 4 was mine (Budom). I drove and made the design calls, and Marcus was with me for the parts that touch his milestones.
+
+**What I did**
+- CSRF protection on every form with Flask-WTF. A form without a valid token is refused, with a friendly "This form expired" page.
+- Emails are lowercased and normalized in Python (`auth.normalize_email`), which fixed the milestone 1 known gap (`JOSÉ@` and `josé@` counted as two emails). The old expected-failure test now passes normally.
+- Parent accounts: a new `parent` role and a `parent_students` table, so one parent manages several children. A child added by a parent has no email or password; the parent logs in for them.
+- New tables: `student_profiles` (graduation year, optional parent contact), `student_intake` and `student_intake_subjects` (welcome answers), and `failed_logins` (rate limiting).
+- Login and logout (`/login`, `/logout`), with a "Keep me signed in" option and rate limiting.
+- Permissions: `login_required`, `role_required`, and `can_act_for(student_id)`, plus an `/account` page.
+- Sign-up for students and parents (`/signup`), then a welcome step: students answer three questions, parents add each child (`/children/new`).
+- `db.transaction()` in `db.py`, so an account and its profile are saved together or not at all.
+- Tests: 280 at the start, 604 now. Every step ran the full suite before and after, added edge-case tests, and had a sabotage check (break each rule, confirm a test fails, put it back).
+
+**Decisions (mine)**
+- Flask-WTF for CSRF instead of writing it by hand.
+- Sign-up includes graduation year and an optional parent contact (first name, last name, email: all three or none).
+- Real parent accounts with linked children, because siblings are common at HSA. Marcus agreed, since booking (milestone 5) and the student dashboard (milestone 6) will use `can_act_for`.
+- The child being acted for is always in the page address (like `/students/18/welcome`), never hidden in the login cookie, so two tabs for two kids can't get mixed up.
+- Graduation years from this year up to 13 years ahead, so a kindergartner starting in the fall fits. The range moves forward every year. The database only blocks nonsense years (outside 2000 to 2100).
+- Passwords: at least 10 characters, at least one number, and at least one symbol (a space doesn't count). Typed twice at sign-up.
+- Rate limiting built with a small table: 5 failed logins for one email locks it for 15 minutes, the same way for emails with and without an account.
+- Login lasts until the browser closes, or 30 days with "Keep me signed in".
+- `inactive` accounts can log in; `deactivated` ones get the same "Email or password is incorrect" as everyone else.
+- After login, students and parents land on Find a tutor; tutors and admins on the home page. A safe "next" page wins.
+- Not logged in: sent to log in, then back. Wrong role: a 403 page. Someone else's record: a 404 that looks exactly like "not found".
+- Who can act for a student: the student, a parent with an active link, or an admin (even for a deactivated student). Tutors can't.
+- A taken email at sign-up says so plainly, with a link to log in.
+- The welcome step can be skipped (the account page reminds them). Afterward, Find a tutor opens filtered to the first subject and the format.
+- A child's last name is filled in from the parent's. At most 10 children per parent.
+
+**Concepts I learned**
+- CSRF: a hidden token proves a form came from this site, not another one riding on the login cookie.
+- Signed cookies: the login cookie holds only the user id, and editing it breaks the signature.
+- Hashing: passwords are only ever stored scrambled, and `check_password_hash` compares without unscrambling.
+- Same message and same timing for "no account" and "wrong password", so login reveals nothing.
+- Session fixation: wipe the session right before logging someone in.
+- Open redirects: only follow "next" addresses that stay on this site.
+- Decorators: one `@login_required` line protects a whole page.
+- Transactions: several writes saved together, or none at all.
+- SQLite type affinity: an INTEGER column turns the text "2031" into the number 2031 before checking it.
+- Checking every form twice: in Python for friendly messages, in the database as the safety net.
+
+**Bugs found along the way**
+- A forged cookie with a huge or odd user id crashed every page. Now it is treated as logged out.
+- Browsers check `type="email"` boxes with old rules that reject accents, so `josé@example.edu` couldn't even submit the login form. Every email form now leaves the checking to the server.
+- Several of my own tests could never fail (the sabotage check found them), so I fixed the tests.
+
+**Shared files changed (for the pull request)**
+- `schema.sql` and `seed.py`: new tables and a sample family (Paula Rivera with Sofia and Diego).
+- `db.py`: the new `transaction()` helper.
+- `templates/layout.html` and `static/styles.css`: additions only (login/sign-up links, account link, one-time messages, form styles).
+- `tests/test_schema.py`: the expected-failure email test now goes through `normalize_email`. `tests/test_tables.py`: the table count became the list of table names.
+- `tests/test_signup.py`: after sign-up, the page now goes to the welcome step instead of Find a tutor or Account (on purpose, in step 7).
+
+**Known gaps (later)**
+- The "email already exists" message at sign-up confirms that an account exists. The private fix needs email sending.
+- Anyone can lock someone else's login for 15 minutes by typing their email wrong 5 times.
+- The lockout is per email, so trying one password against many emails is not slowed down. A per-computer (IP) limit belongs in milestone 10.
+- No limit on how many accounts one computer can create (same milestone 10 fix).
+- Changing a password won't log out other browsers. Matters once password reset exists.
+- No email verification and no password reset yet (both need email sending).
+- A student who signed up alone can't be linked to a parent yet. Linking safely needs an invite email.
+- `failed_logins` never deletes rows, so it keeps growing. Fine for now; an archive step could come in milestone 10.
+- The welcome questions need checking with Denise and Kaylee.
+- Production must set `SESSION_COOKIE_SECURE=1` and run with debug off.
+
+**Next**
+- Marcus and I read the pull request line by line before merging, since it touches passwords.
+- Marcus: milestone 5 (booking), using `can_act_for` before every booking action.

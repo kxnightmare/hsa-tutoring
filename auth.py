@@ -1,0 +1,157 @@
+# auth.py holds the account rules for milestone 4 (emails, safe redirects, and later password rules).
+# These are plain Python functions with no Flask inside, so they can be tested on their own
+# and reused by every route that creates or looks up an account.
+
+# unicodedata is Python's built-in library for the Unicode standard (how letters like é are stored).
+import unicodedata
+
+# urlsplit breaks a web address into its parts (scheme like https, host like evil.com, path like /tutors).
+from urllib.parse import urlsplit
+
+
+def normalize_email(email):
+    """Return the one standard way to write an email, so the same address always matches itself.
+
+    Example: "  JOSÉ@College.Harvard.edu " becomes "josé@college.harvard.edu".
+    """
+    # strip() removes spaces, tabs, and line breaks at the start and end.
+    # People often paste an email with a trailing space, which would otherwise count as a different address.
+    email = email.strip()
+
+    # lower() turns every capital into a small letter, including accented ones (É -> é).
+    # SQLite's COLLATE NOCASE only does this for A to Z, which is why this step lives in Python.
+    # lower() is used instead of casefold(), because casefold() also rewrites some letters
+    # (German ß becomes ss), which would change the address itself.
+    email = email.lower()
+
+    # NFC is the Unicode "composed" form. The letter é can be stored two ways:
+    #   one character (é), or a plain e followed by a separate accent mark.
+    # They look identical on screen but are different text. NFC turns both into the single-character version,
+    # so a copy-pasted email cannot create a second account that looks the same.
+    # This runs AFTER lower(), because lowering a few letters (like Turkish İ) produces a separate accent mark,
+    # and NFC is what tidies that up.
+    return unicodedata.normalize("NFC", email)
+
+
+def is_safe_next(url):
+    """Return True only if url is a page on THIS site, so it is safe to send someone there after login.
+
+    The login page accepts a "next" address, so someone sent to log in can land back where they were.
+    Without this check, an attacker could email a link like /login?next=https://evil.example
+    and the real login page would hand freshly logged-in people over to a fake site ("open redirect").
+    """
+    # Nothing given, or not text at all: not safe (the caller falls back to the normal landing page).
+    if not isinstance(url, str) or not url:
+        return False
+
+    # Hidden control characters (tabs, line breaks, null bytes, and the like) have no place in a real
+    # address on this site. Some browsers silently strip them, which can turn "/\t/evil.example" into "//evil.example".
+    if any(ord(character) < 32 or ord(character) == 127 for character in url):
+        return False
+
+    # Backslashes are refused outright: browsers treat "\" like "/", so "/\evil.example" would act like "//evil.example".
+    if "\\" in url:
+        return False
+
+    # It must be a path on this site: start with exactly one "/".
+    # "//evil.example" means "same scheme, different site" to a browser, so a double slash is refused.
+    if not url.startswith("/") or url.startswith("//"):
+        return False
+
+    # Last check: no scheme (like https: or javascript:) and no host (like evil.example) anywhere.
+    parts = urlsplit(url)
+    return not parts.scheme and not parts.netloc
+
+
+# ------------------------------------------------------------
+# Sign-up rules (milestone 4, step 6). Each check returns a friendly message, or None when the value is fine.
+# The database has matching CHECK rules as a safety net; these exist to give people clear messages.
+# ------------------------------------------------------------
+
+# Password rules, decided by Budom: at least 10 characters, at least one number, at least one symbol.
+MIN_PASSWORD_LENGTH = 10
+
+# The upper limit. Hashing is slow on purpose, so a megabyte-long "password" could tie up the server.
+MAX_PASSWORD_LENGTH = 1000
+
+# Same limits as the users table in schema.sql.
+MAX_NAME_LENGTH = 100
+MAX_EMAIL_LENGTH = 254
+
+# The sign-up form offers graduation years from this year up to 13 years ahead (decided by Budom).
+# A kindergartner starting in the fall graduates 13 years later, so every K-12 grade fits.
+GRADUATION_YEARS_AHEAD = 13
+
+
+def has_hidden_characters(text):
+    """True if text contains control characters: tabs, line breaks, null bytes, and the like."""
+    # Characters numbered below 32, plus 127 (delete), are invisible "control" characters, not letters.
+    return any(ord(character) < 32 or ord(character) == 127 for character in text)
+
+
+def name_problem(name, label="Name"):
+    """Check a first or last name (already trimmed of spaces at the ends)."""
+    if not name:
+        return f"Enter a {label.lower()}."
+    if len(name) > MAX_NAME_LENGTH:
+        return f"{label} can be at most {MAX_NAME_LENGTH} characters."
+    if has_hidden_characters(name):
+        return f"{label} can't contain tabs or line breaks."
+    # A spreadsheet may run text starting with = + @ as a formula when an admin opens a CSV export.
+    if name[0] in "=+@":
+        return f"{label} can't start with =, +, or @."
+    return None
+
+
+def email_problem(email):
+    """Check an email address (already run through normalize_email)."""
+    if not email:
+        return "Enter an email address."
+    if len(email) > MAX_EMAIL_LENGTH:
+        return f"Email can be at most {MAX_EMAIL_LENGTH} characters."
+    # The basic shape: exactly one @, something before it, and a dot with something on both sides after it.
+    # No spaces or hidden characters anywhere. (Proving an address really exists needs an email to be sent.)
+    local, at, domain = email.partition("@")
+    looks_right = (
+        at == "@"
+        and local
+        and "@" not in domain
+        and "." in domain
+        and not domain.startswith(".")
+        and not domain.endswith(".")
+        and " " not in email
+        and not has_hidden_characters(email)
+    )
+    if not looks_right:
+        return "Enter a valid email address, like name@example.com."
+    return None
+
+
+def password_problems(password):
+    """Return every rule this password breaks, as a list of messages (an empty list means it is fine).
+
+    All the problems are listed at once, so nobody has to fix them one at a time.
+    """
+    problems = []
+    if len(password) < MIN_PASSWORD_LENGTH:
+        problems.append(f"Password must be at least {MIN_PASSWORD_LENGTH} characters.")
+    if len(password) > MAX_PASSWORD_LENGTH:
+        problems.append(f"Password can be at most {MAX_PASSWORD_LENGTH} characters.")
+    # isdigit() is True for number characters (0 to 9, and digits from other alphabets).
+    if not any(character.isdigit() for character in password):
+        problems.append("Password needs at least one number.")
+    # A symbol is anything that is not a letter, not a number, and not a space (Budom's rule).
+    # isalnum() means "letter or number", in any alphabet; isspace() means a space.
+    if not any(not character.isalnum() and not character.isspace() for character in password):
+        problems.append("Password needs at least one symbol, like ! or #.")
+    if has_hidden_characters(password):
+        problems.append("Password can't contain tabs, line breaks, or other hidden characters.")
+    return problems
+
+
+def graduation_years(current_year):
+    """The graduation years the sign-up form offers: this year up to GRADUATION_YEARS_AHEAD years ahead.
+
+    The range moves forward on its own every year, because it is built from the current year.
+    """
+    return list(range(current_year, current_year + GRADUATION_YEARS_AHEAD + 1))

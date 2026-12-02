@@ -8,3 +8,8 @@ Flask==3.1.3
 
 # python-dotenv: reads the .env file so secrets live outside the code.
 python-dotenv==1.2.4
+
+# Flask-WTF: adds CSRF protection. Every form gets a secret token, and any POST without a valid one is rejected.
+# This stops another website from submitting forms here using a logged-in visitor's cookie.
+# It installs WTForms alongside it automatically.
+Flask-WTF==1.3.0

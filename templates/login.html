@@ -1,0 +1,56 @@
+{#
+  login.html is the login page (milestone 4).
+  It only ever receives: an error message, the email that was typed, and a safe "next" address.
+  The password is never sent back to the page, so it is never shown or stored anywhere.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Log in | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Log in</h1>
+
+    {#
+      The error box. role="alert" makes screen readers announce it as soon as the page loads.
+      Jinja escapes the text automatically, so nothing in it can run as code.
+    #}
+    {% if error %}
+        <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+
+    {#
+      method="post" keeps the password out of the URL (URLs end up in browser history and server logs).
+      novalidate turns off the browser's own checks. Browsers check type="email" with old rules that reject
+      accented letters, so josé@example.edu could not even be submitted. The server checks everything instead.
+    #}
+    <form class="auth-form" method="post" action="{{ url_for('login') }}" novalidate>
+        {#
+          The CSRF token. csrf_token() comes from Flask-WTF. Without this hidden field,
+          the server rejects the form with 400 Bad Request.
+        #}
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        {# The page to return to after login. It was already checked as safe in app.py, and is checked again on submit. #}
+        <input type="hidden" name="next" value="{{ next_url }}">
+
+        {#
+          autocomplete="username" and "current-password" tell password managers which box is which.
+          The typed email is put back after a failed try so it does not need retyping. The password never is.
+        #}
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" value="{{ email }}" autocomplete="username" maxlength="254" required autofocus>
+
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="1000" required>
+
+        {# Ticked: stay logged in for 30 days. Not ticked: logged out when the browser closes. #}
+        <label class="checkbox">
+            <input type="checkbox" name="remember">
+            Keep me signed in for 30 days
+        </label>
+
+        <button type="submit">Log in</button>
+    </form>
+
+    <p class="muted">New here? <a href="{{ url_for('signup') }}">Create an account</a></p>
+{% endblock %}

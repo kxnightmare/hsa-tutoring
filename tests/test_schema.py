@@ -17,6 +17,9 @@ import unittest
 # pathlib finds schema.sql no matter which folder the tests are run from.
 from pathlib import Path
 
+# normalize_email (auth.py) is how every email is cleaned up before it reaches the database.
+from auth import normalize_email
+
 # schema.sql lives one folder up from this file (tests/ -> project folder).
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema.sql"
 
@@ -92,14 +95,13 @@ class TestUsers(SchemaTestCase):
         # tia@college.harvard.edu already exists (from setUp), so a capitalized copy must be refused.
         self.assertRejected(INSERT_USER, ("student", "A", "B", "TIA@College.Harvard.edu", FAKE_HASH))
 
-    @unittest.expectedFailure
     def test_duplicate_email_ignores_capital_accented_letters(self):
-        # KNOWN GAP: SQLite only ignores capitals for A to Z, so JOSÉ and josé look different to it.
-        # The fix belongs in Python (lowercase every email before saving), planned for login in milestone 4.
-        # expectedFailure means this test is SUPPOSED to fail for now. Once Python handles it,
-        # this test gets rewritten to go through that Python code and remove expectedFailure.
-        self.db.execute(INSERT_USER, ("student", "J", "N", "josé@x.edu", FAKE_HASH))
-        self.assertRejected(INSERT_USER, ("student", "J", "N", "JOSÉ@x.edu", FAKE_HASH))
+        # SQLite only ignores capitals for A to Z, so on its own it treats JOSÉ and josé as different emails.
+        # The fix lives in Python: auth.normalize_email lowercases every email before it is saved.
+        # This test was marked expectedFailure until milestone 4. It now goes through normalize_email,
+        # the same way every account form does, and the duplicate must be rejected.
+        self.db.execute(INSERT_USER, ("student", "J", "N", normalize_email("josé@x.edu"), FAKE_HASH))
+        self.assertRejected(INSERT_USER, ("student", "J", "N", normalize_email("JOSÉ@x.edu"), FAKE_HASH))
 
     def test_only_hashed_passwords_are_allowed(self):
         # A plain-text password or an empty value must never be stored.
