@@ -153,8 +153,8 @@ class DirectoryTestCase(unittest.TestCase):
             end = f"2025-03-03T{hour + 1}:00:00Z"
             # Book as upcoming (the booking triggers check the student, tutor, and purchase), then mark completed.
             session_id = con.execute(
-                """INSERT INTO sessions (tutor_id, student_id, purchase_id, start_at, minutes, end_at, type)
-                   VALUES (?, 7, 1, ?, 60, ?, 'online')""",
+                """INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type)
+                   VALUES (?, 7, 1, 7, ?, 60, ?, 'online')""",
                 (tutor_id, start, end),
             ).lastrowid
             con.execute("UPDATE sessions SET status = 'completed' WHERE id = ?", (session_id,))
@@ -411,8 +411,8 @@ class TestSorting(DirectoryTestCase):
         con.execute("PRAGMA foreign_keys = ON")
         for hour in (16, 17):
             session_id = con.execute(
-                """INSERT INTO sessions (tutor_id, student_id, purchase_id, start_at, minutes, end_at, type)
-                   VALUES (2, 7, 1, ?, 60, ?, 'online')""",
+                """INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type)
+                   VALUES (2, 7, 1, 7, ?, 60, ?, 'online')""",
                 (f"2025-03-03T{hour}:00:00Z", f"2025-03-03T{hour + 1}:00:00Z"),
             ).lastrowid
             con.execute("UPDATE sessions SET status = 'completed' WHERE id = ?", (session_id,))
