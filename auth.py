@@ -2,6 +2,9 @@
 # These are plain Python functions with no Flask inside, so they can be tested on their own
 # and reused by every route that creates or looks up an account.
 
+# ipaddress is Python's built-in library for reading and comparing internet (IP) addresses.
+import ipaddress
+
 # unicodedata is Python's built-in library for the Unicode standard (how letters like é are stored).
 import unicodedata
 
@@ -155,3 +158,41 @@ def graduation_years(current_year):
     The range moves forward on its own every year, because it is built from the current year.
     """
     return list(range(current_year, current_year + GRADUATION_YEARS_AHEAD + 1))
+
+
+# What rate limits record when the address is missing or cannot be read.
+UNKNOWN_IP = "unknown"
+
+# How many bits of an IPv6 address name one connection. A home or phone connection on IPv6 is usually handed a
+# whole "/64" block (about 18 quintillion addresses), so counting single IPv6 addresses would let one
+# computer switch addresses forever and never hit a limit. The whole block counts as one computer instead.
+IPV6_BLOCK_BITS = 64
+
+
+def ip_key(address):
+    """Turn a visitor's address into the key the rate limits count by, so one computer always gets one key.
+
+    Examples: "203.0.113.7" stays "203.0.113.7".
+              "2001:db8:1:2:aaaa:bbbb:cccc:dddd" becomes "2001:db8:1:2::/64" (its whole block).
+              "::ffff:203.0.113.7" (an IPv4 address written the IPv6 way) becomes "203.0.113.7".
+              None, "", or junk becomes "unknown".
+    """
+    # Only text can be an address. None happens when the web server does not say where a request came from.
+    if not isinstance(address, str):
+        return UNKNOWN_IP
+    try:
+        parsed = ipaddress.ip_address(address.strip())
+    except ValueError:
+        # Not a real address. Real web servers never send this, but it must not crash login.
+        return UNKNOWN_IP
+
+    if parsed.version == 6:
+        # An IPv4 address written in IPv6 form is the same computer as the plain IPv4 address.
+        if parsed.ipv4_mapped is not None:
+            return str(parsed.ipv4_mapped)
+        # strict=False lets ip_network accept a full address and keep only its first 64 bits.
+        return str(ipaddress.ip_network(f"{parsed}/{IPV6_BLOCK_BITS}", strict=False))
+
+    # str() writes the address one standard way, so the same computer always gets the same key.
+    return str(parsed)
+

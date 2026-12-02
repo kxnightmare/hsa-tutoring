@@ -34,6 +34,9 @@ from flask import Flask, abort, flash, g, redirect, render_template, request, se
 # was made and compares the two. generate_password_hash makes a hash (used once below for timing).
 from werkzeug.security import check_password_hash, generate_password_hash
 
+# ProxyFix (also from werkzeug) reads a visitor's real address when the site runs behind a proxy (see below).
+from werkzeug.middleware.proxy_fix import ProxyFix
+
 # CSRFProtect (from Flask-WTF) checks a secret token on every form submission.
 # CSRF ("cross-site request forgery") is when another website tricks a logged-in visitor's browser
 # into submitting a form here. The browser sends the login cookie automatically, so without a token
@@ -50,6 +53,7 @@ from auth import (
     MAX_PASSWORD_LENGTH,
     email_problem,
     graduation_years,
+    ip_key,
     is_safe_next,
     name_problem,
     normalize_email,
@@ -102,6 +106,40 @@ app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE") ==
 
 # How long "Keep me signed in" lasts. Without that box ticked, the login ends when the browser closes.
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
+
+# --- Visitor addresses behind a proxy ---
+# Rate limits count by the visitor's IP address. On a real server, a proxy (a server in front of this one) usually
+# passes every request along, so each request seems to come from the proxy. The proxy writes the real address
+# into a header called X-Forwarded-For. Anyone can send that header too, so it is only trusted for as many
+# proxies as really sit in front of the site. TRUSTED_PROXY_COUNT in .env says how many: 0 (the default, right
+# for the laptop) ignores the header completely. Too high a number would let visitors pick their own address
+# and dodge every limit; too low would make everyone look like the proxy and share one limit.
+MAX_TRUSTED_PROXIES = 5
+
+
+def trusted_proxy_count(text):
+    """Read TRUSTED_PROXY_COUNT: a whole number from 0 to MAX_TRUSTED_PROXIES. Empty or missing means 0."""
+    text = (text or "").strip()
+    if not text:
+        return 0
+    message = f"TRUSTED_PROXY_COUNT must be a whole number from 0 to {MAX_TRUSTED_PROXIES}."
+    # int() refuses "1.5" and "two" with a ValueError, which becomes the clear message above.
+    try:
+        count = int(text)
+    except ValueError:
+        raise RuntimeError(message) from None
+    # Negative numbers and numbers above the maximum are whole numbers, so they are checked separately.
+    if not 0 <= count <= MAX_TRUSTED_PROXIES:
+        raise RuntimeError(message)
+    return count
+
+
+# A wrong setting stops the app at startup with a clear message, instead of quietly breaking the limits.
+PROXY_COUNT = trusted_proxy_count(os.environ.get("TRUSTED_PROXY_COUNT"))
+if PROXY_COUNT:
+    # x_for is how many proxies' X-Forwarded-For entries to trust. ProxyFix then sets request.remote_addr
+    # to the real visitor's address.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=PROXY_COUNT)
 
 
 # A "route" connects a URL to a Python function.
@@ -566,10 +604,27 @@ def tutor_profile(tutor_id):
 # Accounts and login (milestone 4)
 # ============================================================
 
-# Rate limiting: after MAX_FAILED_LOGINS wrong tries for one email within LOCKOUT_MINUTES,
-# the login page stops checking passwords for that email until the oldest failure is old enough.
+# Rate limiting (Budom's decisions). Within LOCKOUT_MINUTES, the login page stops checking passwords after:
+#   MAX_FAILED_LOGINS failures for one email from one computer. Counting per computer means a stranger
+#     who types someone's email wrong only locks it on the stranger's own computer, not everywhere.
+#   MAX_FAILED_LOGINS_PER_EMAIL failures for one email from anywhere, so spreading guesses across
+#     many computers still runs into a wall.
+#   MAX_FAILED_LOGINS_PER_IP failures from one computer across all emails, so trying one common password
+#     on many emails stops too. It is high because a whole dorm or household can share one address.
+# The lock ends once the failures are older than LOCKOUT_MINUTES.
 MAX_FAILED_LOGINS = 5
+MAX_FAILED_LOGINS_PER_EMAIL = 50
+MAX_FAILED_LOGINS_PER_IP = 100
 LOCKOUT_MINUTES = 15
+
+# Rate limiting for sign-up (Budom's decision): one computer gets at most MAX_SIGNUPS_PER_IP accounts created
+# or "email already exists" answers in SIGNUP_WINDOW_MINUTES.
+MAX_SIGNUPS_PER_IP = 10
+SIGNUP_WINDOW_MINUTES = 60
+
+# Failed logins and sign-up attempts hold IP addresses, which are personal data, so they are deleted once
+# they are this many days old (Budom's decision). The database refuses to delete anything under a day old.
+RECORD_KEEP_DAYS = 30
 
 # One message for every kind of failed login: unknown email, wrong password, or a deactivated account.
 # A more specific message ("no account with that email") would let anyone test which emails are customers.
@@ -590,8 +645,62 @@ LOGIN_STATUSES = ("active", "inactive")
 # would give away "this email has no account", even with the same error message.
 DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(32))
 
-# The failed-login count for one email since a cutoff time (uses the failed_logins_by_email_and_time index).
+# The three failed-login counts since a cutoff time. Each one uses an index from schema.sql.
 RECENT_FAILURES_SQL = "SELECT count(*) AS n FROM failed_logins WHERE email = ? AND created_at > ?"
+RECENT_FAILURES_FROM_IP_FOR_EMAIL_SQL = (
+    "SELECT count(*) AS n FROM failed_logins WHERE email = ? AND ip = ? AND created_at > ?"
+)
+RECENT_FAILURES_FROM_IP_SQL = "SELECT count(*) AS n FROM failed_logins WHERE ip = ? AND created_at > ?"
+
+# Sign-up attempts from one computer since a cutoff time.
+RECENT_SIGNUPS_FROM_IP_SQL = "SELECT count(*) AS n FROM signup_attempts WHERE ip = ? AND created_at > ?"
+
+
+def client_ip():
+    """The current visitor's computer, as the key the rate limits count by (see auth.ip_key)."""
+    # remote_addr is the address the request came from (the real visitor's, once ProxyFix has run).
+    return ip_key(request.remote_addr)
+
+
+def delete_old_records(con):
+    """Delete failed logins and sign-up attempts older than RECORD_KEEP_DAYS, because they hold IP addresses.
+
+    Runs each time a new row is recorded, so cleanup happens on its own and nobody has to remember it.
+    The created_at indexes keep it quick: the database jumps straight to the old rows.
+    """
+    cutoff = (utc_now() - timedelta(days=RECORD_KEEP_DAYS)).strftime(UTC_FORMAT)
+    con.execute("DELETE FROM failed_logins WHERE created_at < ?", (cutoff,))
+    con.execute("DELETE FROM signup_attempts WHERE created_at < ?", (cutoff,))
+
+
+def login_is_locked(email, ip):
+    """True if any of the three login limits has been reached for this email and computer."""
+    # The cutoff time is worked out in Python with utc_now(), so tests can move the clock.
+    cutoff = (utc_now() - timedelta(minutes=LOCKOUT_MINUTES)).strftime(UTC_FORMAT)
+    from_this_ip = db.query(RECENT_FAILURES_FROM_IP_FOR_EMAIL_SQL, (email, ip, cutoff), one=True)["n"]
+    for_this_email = db.query(RECENT_FAILURES_SQL, (email, cutoff), one=True)["n"]
+    from_this_computer = db.query(RECENT_FAILURES_FROM_IP_SQL, (ip, cutoff), one=True)["n"]
+    return (
+        from_this_ip >= MAX_FAILED_LOGINS
+        or for_this_email >= MAX_FAILED_LOGINS_PER_EMAIL
+        or from_this_computer >= MAX_FAILED_LOGINS_PER_IP
+    )
+
+
+def signup_is_limited(ip):
+    """True if this computer has reached the sign-up limit for the current window."""
+    cutoff = (utc_now() - timedelta(minutes=SIGNUP_WINDOW_MINUTES)).strftime(UTC_FORMAT)
+    return db.query(RECENT_SIGNUPS_FROM_IP_SQL, (ip, cutoff), one=True)["n"] >= MAX_SIGNUPS_PER_IP
+
+
+def record_signup_attempt(con, outcome, ip):
+    """Record one sign-up outcome ('created' or 'email_taken') for the limit, then clean out old rows."""
+    now_text = utc_now().strftime(UTC_FORMAT)
+    con.execute(
+        "INSERT INTO signup_attempts (outcome, ip, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        (outcome, ip, now_text, now_text),
+    )
+    delete_old_records(con)
 
 
 @app.before_request
@@ -696,11 +805,9 @@ def login():
     ):
         return render_login(LOGIN_ERROR, "", next_url, 401)
 
-    # Rate limiting: count this email's failures in the last LOCKOUT_MINUTES.
-    # The cutoff time is worked out in Python with utc_now(), so tests can move the clock.
-    cutoff = (utc_now() - timedelta(minutes=LOCKOUT_MINUTES)).strftime(UTC_FORMAT)
-    recent_failures = db.query(RECENT_FAILURES_SQL, (email, cutoff), one=True)["n"]
-    if recent_failures >= MAX_FAILED_LOGINS:
+    # Rate limiting: check the three limits for this email and this computer.
+    ip = client_ip()
+    if login_is_locked(email, ip):
         # Locked: the password is not even checked, so guessing gets nowhere. Nothing new is recorded,
         # so the lock ends LOCKOUT_MINUTES after the failures, instead of being stretched by every try.
         # This happens the same way for emails with and without an account, so it reveals nothing.
@@ -725,11 +832,14 @@ def login():
         # Record the failure, then show the one shared error message.
         # The time comes from utc_now() (not the database's clock) so the lockout count above and this
         # record always agree, and tests can move the clock.
+        # One transaction, so the new failure and the cleanup of old ones are saved together.
         now_text = utc_now().strftime(UTC_FORMAT)
-        db.execute(
-            "INSERT INTO failed_logins (email, created_at, updated_at) VALUES (?, ?, ?)",
-            (email, now_text, now_text),
-        )
+        with db.transaction() as con:
+            con.execute(
+                "INSERT INTO failed_logins (email, ip, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (email, ip, now_text, now_text),
+            )
+            delete_old_records(con)
         return render_login(LOGIN_ERROR, email, next_url, 401)
 
     # --- Logged in ---
@@ -957,6 +1067,7 @@ PASSWORD_MISMATCH_ERROR = "The two passwords don't match."
 PARENT_CONTACT_ERROR = "Fill in the parent's first name, last name, and email, or leave all three empty."
 PARENT_EMAIL_SAME_ERROR = "The parent's email must be different from the student's email."
 GRADUATION_YEAR_ERROR = "Choose a graduation year from the list."
+SIGNUP_LIMIT_ERROR = "Too many sign-ups from this network in the last hour. Try again later."
 
 
 def boston_year():
@@ -996,6 +1107,8 @@ def read_account_fields(form):
         errors["email"] = [problem]
     elif email_is_taken(values["email"]):
         errors["email"] = [EMAIL_TAKEN_ERROR]
+        # This answer reveals that the email has an account, so it counts toward the sign-up limit.
+        record_email_taken()
 
     problems = password_problems(password)
     if problems:
@@ -1004,6 +1117,12 @@ def read_account_fields(form):
         errors["confirm_password"] = [PASSWORD_MISMATCH_ERROR]
 
     return values, password, errors
+
+
+def record_email_taken():
+    """Count one "email already exists" answer toward this computer's sign-up limit."""
+    with db.transaction() as con:
+        record_signup_attempt(con, "email_taken", client_ip())
 
 
 def create_account(role, values, password, extra_writes=None):
@@ -1023,9 +1142,13 @@ def create_account(role, values, password, extra_writes=None):
             ).lastrowid
             if extra_writes:
                 extra_writes(con, user_id)
+            # Counted toward this computer's sign-up limit, saved together with the account.
+            record_signup_attempt(con, "created", client_ip())
     except sqlite3.IntegrityError:
         # The usual reason: someone signed up with this email between the check above and this write.
         if email_is_taken(values["email"]):
+            # The form is about to say the email is taken, so this counts like any other such answer.
+            record_email_taken()
             return None
         # Any other refusal means the Python checks missed something the database caught.
         # Let it crash loudly (a 500 page with no details) so the tests and logs show the gap.
@@ -1050,6 +1173,13 @@ def signup_student():
 
     if request.method == "GET":
         return render_template("signup_student.html", values={}, errors={}, years=years)
+
+    # The sign-up limit is checked before anything typed, so a blocked computer cannot even learn
+    # whether an email has an account. 429 is the standard "Too Many Requests" status.
+    if signup_is_limited(client_ip()):
+        return render_template(
+            "signup_student.html", values={}, errors={}, years=years, limit_error=SIGNUP_LIMIT_ERROR
+        ), 429
 
     values, password, errors = read_account_fields(request.form)
 
@@ -1119,6 +1249,10 @@ def signup_parent():
 
     if request.method == "GET":
         return render_template("signup_parent.html", values={}, errors={})
+
+    # Same limit as student sign-up, checked before anything typed.
+    if signup_is_limited(client_ip()):
+        return render_template("signup_parent.html", values={}, errors={}, limit_error=SIGNUP_LIMIT_ERROR), 429
 
     values, password, errors = read_account_fields(request.form)
     if errors:

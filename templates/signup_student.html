@@ -1,7 +1,7 @@
 {#
   signup_student.html: a student creates their own account.
   Receives: values (what was typed, to refill the boxes), errors (messages per field), years (the
-  graduation years on offer: this year up to 13 years ahead).
+  graduation years on offer: this year up to 13 years ahead), and limit_error (the sign-up limit message, if reached).
 #}
 {% extends "layout.html" %}
 {% from "form_macros.html" import field_errors, described_by %}
@@ -11,7 +11,10 @@
 {% block main %}
     <h1>Student sign-up</h1>
 
-    {% if errors %}
+    {# limit_error: this computer reached the sign-up limit. Nothing typed was checked, so no field has details. #}
+    {% if limit_error %}
+        <p class="form-error" role="alert">{{ limit_error }}</p>
+    {% elif errors %}
         <p class="form-error" role="alert">Some fields need fixing. Details are below each one.</p>
     {% endif %}
 

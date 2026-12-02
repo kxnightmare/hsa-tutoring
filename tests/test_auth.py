@@ -17,6 +17,7 @@ from auth import (
     email_problem,
     graduation_years,
     has_hidden_characters,
+    ip_key,
     is_safe_next,
     name_problem,
     normalize_email,
@@ -255,6 +256,53 @@ class TestGraduationYearsAndHiddenCharacters(unittest.TestCase):
             with self.subTest(text=repr(text)):
                 self.assertTrue(has_hidden_characters("a" + text + "b"))
 
+
+class TestIpKey(unittest.TestCase):
+    """ip_key must give one computer exactly one key, and never crash on odd input (it runs on every login)."""
+
+    def test_ipv4_stays_as_it_is(self):
+        self.assertEqual(ip_key("203.0.113.7"), "203.0.113.7")
+
+    def test_spaces_and_line_breaks_around_an_address_are_ignored(self):
+        self.assertEqual(ip_key("  203.0.113.7 "), "203.0.113.7")
+        self.assertEqual(ip_key("203.0.113.7\n"), "203.0.113.7")
+
+    def test_ipv6_becomes_its_whole_64_block(self):
+        self.assertEqual(ip_key("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:db8:1:2::/64")
+
+    def test_addresses_in_one_ipv6_block_share_a_key(self):
+        # One home connection can switch between these freely, so they must count as one computer.
+        self.assertEqual(ip_key("2001:db8:1:2::1"), ip_key("2001:db8:1:2:ffff:ffff:ffff:ffff"))
+
+    def test_neighboring_ipv6_blocks_get_different_keys(self):
+        self.assertNotEqual(ip_key("2001:db8:1:2::1"), ip_key("2001:db8:1:3::1"))
+
+    def test_neighboring_ipv4_addresses_get_different_keys(self):
+        # IPv4 addresses are scarce, so each one is its own computer.
+        self.assertNotEqual(ip_key("203.0.113.7"), ip_key("203.0.113.8"))
+
+    def test_ways_of_writing_one_ipv6_address_give_one_key(self):
+        # Capitals and the :: shortcut are just different spellings of the same address.
+        self.assertEqual(ip_key("2001:DB8:0:0:0:0:0:1"), ip_key("2001:db8::1"))
+
+    def test_ipv4_written_the_ipv6_way_is_the_same_computer(self):
+        self.assertEqual(ip_key("::ffff:203.0.113.7"), "203.0.113.7")
+
+    def test_missing_or_junk_addresses_become_unknown(self):
+        for bad in [None, "", "   ", "junk", "999.1.1.1", "203.0.113", "1.2.3.4.5", "203.0.113.7/24",
+                    "203.0.113.7 x", "' OR 1=1 --", 12345, b"203.0.113.7", ["203.0.113.7"]]:
+            with self.subTest(address=repr(bad)):
+                self.assertEqual(ip_key(bad), "unknown")
+
+    def test_every_key_fits_the_database_rule(self):
+        # The ip columns allow 1 to 64 characters with no spaces or hidden characters.
+        for address in ["255.255.255.255", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "fe80::1%eth0", None,
+                        "::", "0.0.0.0", "::1"]:
+            with self.subTest(address=address):
+                key = ip_key(address)
+                self.assertTrue(1 <= len(key) <= 64)
+                self.assertFalse(has_hidden_characters(key))
+                self.assertNotIn(" ", key)
 
 if __name__ == "__main__":
     unittest.main()

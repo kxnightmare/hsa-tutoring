@@ -21,6 +21,7 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS signup_attempts;
 DROP TABLE IF EXISTS failed_logins;
 DROP TABLE IF EXISTS student_intake_subjects;
 DROP TABLE IF EXISTS student_intake;
@@ -1107,12 +1108,15 @@ END;
 
 -- ============================================================
 -- failed_logins: one row for every wrong email or password typed on the login page (milestone 4).
--- Used for rate limiting: after 5 failures for the same email within 15 minutes, the login page
--- refuses to check any more passwords for that email until the oldest failure is 15 minutes old.
--- This stops someone from guessing passwords over and over. (The 5 and 15 live in Python, so they
--- can be tuned without rebuilding the database.)
+-- Used for rate limiting. Within 15 minutes, the login page stops checking passwords after:
+--   5 failures for one email from one computer (IP address), so a stranger cannot lock someone out
+--     from their own computer,
+--   50 failures for one email from anywhere, so spreading guesses over many computers still stops, and
+--   100 failures from one computer across all emails, so trying one password on many emails stops too.
+-- (The numbers live in Python, so they can be tuned without rebuilding the database.)
 -- This table is never shown on any page. It is not linked to users on purpose: it also records emails
 -- that have no account, and the lockout must behave the same for both, so it reveals nothing.
+-- IP addresses are personal data, so rows are deleted after 30 days (see the delete rule below).
 -- ============================================================
 
 CREATE TABLE failed_logins (
@@ -1125,6 +1129,15 @@ CREATE TABLE failed_logins (
     email TEXT NOT NULL COLLATE NOCASE CHECK (
         length(email) BETWEEN 1 AND 254 AND instr(email, char(0)) = 0
         AND NOT (email GLOB '*[' || char(9, 10, 13) || ']*')
+    ),
+
+    -- ip: which computer the attempt came from, as auth.ip_key writes it: an IPv4 address like 203.0.113.7,
+    -- an IPv6 block like 2001:db8:1:2::/64, or 'unknown'. Required, so no failure is ever recorded
+    -- without one (the lockout would silently stop counting it per computer).
+    -- 1 to 64 characters, with the same hidden-character rules as email.
+    ip TEXT NOT NULL CHECK (
+        length(ip) BETWEEN 1 AND 64 AND instr(ip, char(0)) = 0
+        AND NOT (ip GLOB '*[' || char(9, 10, 13, 32) || ']*')
     ),
 
     -- created_at is the moment of the failed attempt. The lockout counts rows newer than 15 minutes ago.
@@ -1142,6 +1155,11 @@ CREATE TABLE failed_logins (
 -- instead of reading every row. The lockout check runs on every login, so this keeps it fast as the table grows.
 CREATE INDEX failed_logins_by_email_and_time ON failed_logins (email, created_at);
 
+-- The same idea for one computer's recent failures (the 100-per-computer limit),
+-- and for finding rows older than 30 days quickly when they are cleaned up.
+CREATE INDEX failed_logins_by_ip_and_time ON failed_logins (ip, created_at);
+CREATE INDEX failed_logins_by_time ON failed_logins (created_at);
+
 -- Failed logins are a record of what happened, so they can never be edited.
 -- Otherwise someone with database access could quietly reset a lockout by changing the times.
 CREATE TRIGGER failed_logins_no_update
@@ -1150,8 +1168,64 @@ BEGIN
     SELECT RAISE(ABORT, 'Failed logins are a record and are never edited.');
 END;
 
+-- Old failures are deleted after 30 days (the website does this itself, in app.py), because they hold
+-- IP addresses. Anything less than a day old can never be deleted: deleting recent failures would quietly
+-- end a lockout, the same trick the rule above blocks for editing. A day is far longer than the 15-minute
+-- lockout, so the cleanup never comes close to this line.
 CREATE TRIGGER failed_logins_no_delete
 BEFORE DELETE ON failed_logins
+FOR EACH ROW WHEN OLD.created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')
 BEGIN
-    SELECT RAISE(ABORT, 'Failed logins are never deleted.');
+    SELECT RAISE(ABORT, 'Failed logins less than a day old are never deleted.');
+END;
+
+
+-- ============================================================
+-- signup_attempts: one row each time the sign-up form either creates an account or answers
+-- "an account with this email already exists" (milestone 4 follow-up).
+-- Used for rate limiting: one computer gets at most 10 of these per hour. That stops one computer from
+-- creating piles of accounts, and slows anyone using the sign-up form to check which emails have
+-- accounts down to 10 emails an hour. (The numbers live in Python.)
+-- Only the computer and the time are kept, not the email or the account, because that is all the limit
+-- needs. IP addresses are personal data, so rows are deleted after 30 days, like failed_logins.
+-- ============================================================
+
+CREATE TABLE signup_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- outcome: 'created' (a new account) or 'email_taken' (the form said the email already has an account).
+    outcome TEXT NOT NULL CHECK (outcome IN ('created', 'email_taken')),
+
+    -- ip: the same format and rules as failed_logins.ip.
+    ip TEXT NOT NULL CHECK (
+        length(ip) BETWEEN 1 AND 64 AND instr(ip, char(0)) = 0
+        AND NOT (ip GLOB '*[' || char(9, 10, 13, 32) || ']*')
+    ),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    -- Never edited, so it always equals created_at (every table has one, project rule 2).
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+-- Fast counting of one computer's recent sign-ups, and fast cleanup of old rows.
+CREATE INDEX signup_attempts_by_ip_and_time ON signup_attempts (ip, created_at);
+CREATE INDEX signup_attempts_by_time ON signup_attempts (created_at);
+
+-- A record of what happened: never edited, so the limit cannot be reset by changing times.
+CREATE TRIGGER signup_attempts_no_update
+BEFORE UPDATE ON signup_attempts
+BEGIN
+    SELECT RAISE(ABORT, 'Sign-up attempts are a record and are never edited.');
+END;
+
+-- Deleted only once at least a day old (the 30-day cleanup), so the hourly limit cannot be reset by deleting.
+CREATE TRIGGER signup_attempts_no_delete
+BEFORE DELETE ON signup_attempts
+FOR EACH ROW WHEN OLD.created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')
+BEGIN
+    SELECT RAISE(ABORT, 'Sign-up attempts less than a day old are never deleted.');
 END;
