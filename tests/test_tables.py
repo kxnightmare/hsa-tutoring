@@ -409,12 +409,14 @@ class TestWholeSchema(TablesTestCase):
         # The exact list of tables (this used to be a count of 10). Naming them means a new, renamed, or
         # missing table fails here, so nobody adds a table without checking it follows the never-delete rule.
         # Milestone 4 added parent_students (parent accounts), the three student sign-up tables,
-        # and failed_logins (rate limiting).
+        # and failed_logins (rate limiting). The milestone 4 follow-up added signup_attempts (sign-up limit),
+        # link_codes (linking a parent to an existing student), link_code_failures (wrong-code limit),
+        # and login_setup_codes (a child with no login setting up their own).
         self.assertEqual(sorted(tables), sorted([
             "users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
             "packages", "package_tutors", "purchases", "sessions", "reviews",
             "parent_students", "student_profiles", "student_intake", "student_intake_subjects",
-            "failed_logins",
+            "failed_logins", "signup_attempts", "link_codes", "link_code_failures", "login_setup_codes",
         ]))
         for table in tables:
             with self.subTest(table=table):

@@ -18,8 +18,9 @@ from pathlib import Path
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema.sql"
 
 # Reusable SQL. The ? marks are placeholders that sqlite3 fills in safely.
-INSERT_FAILURE = "INSERT INTO failed_logins (email) VALUES (?)"
-INSERT_FAILURE_AT = "INSERT INTO failed_logins (email, created_at, updated_at) VALUES (?, ?, ?)"
+# Every failure records which computer (ip) it came from; these tests use one fixed address.
+INSERT_FAILURE = "INSERT INTO failed_logins (email, ip) VALUES (?, '203.0.113.7')"
+INSERT_FAILURE_AT = "INSERT INTO failed_logins (email, ip, created_at, updated_at) VALUES (?, '203.0.113.7', ?, ?)"
 
 # The count the login page will run: one email's failures newer than a cutoff time.
 COUNT_RECENT = "SELECT count(*) FROM failed_logins WHERE email = ? AND created_at > ?"
@@ -110,6 +111,167 @@ class TestFailedLogins(unittest.TestCase):
         plan = " ".join(str(row) for row in self.db.execute("EXPLAIN QUERY PLAN " + COUNT_RECENT, ("a@x.edu", "x")))
         self.assertIn("failed_logins_by_email_and_time", plan)
 
+
+# Times relative to the database's own clock. The delete rule uses the real clock (not a test clock),
+# so old and recent rows are made with SQLite's strftime(..., 'now', ...).
+AGO = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)"
+
+
+class TestFailedLoginComputers(unittest.TestCase):
+    """The ip column (milestone 4 follow-up) and the rule that only day-old rows can be deleted."""
+
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.db.executescript(SCHEMA_PATH.read_text())
+
+    def tearDown(self):
+        self.db.close()
+
+    def value(self, sql, params=()):
+        return self.db.execute(sql, params).fetchone()[0]
+
+    def assertRejected(self, sql, params=()):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(sql, params)
+
+    def add(self, email="maya@x.edu", ip="203.0.113.7", ago="-0 seconds"):
+        self.db.execute(
+            f"INSERT INTO failed_logins (email, ip, created_at, updated_at) VALUES (?, ?, {AGO}, {AGO})",
+            (email, ip, ago, ago),
+        )
+
+    def test_real_addresses_and_unknown_are_recorded(self):
+        for ip in ["203.0.113.7", "2001:db8:1:2::/64", "unknown", "x" * 64]:
+            with self.subTest(ip=ip):
+                self.add(ip=ip)
+        self.assertEqual(self.value("SELECT count(*) FROM failed_logins"), 4)
+
+    def test_every_failure_needs_an_address(self):
+        # Without one, the per-computer limits would silently stop counting it.
+        self.assertRejected("INSERT INTO failed_logins (email) VALUES ('maya@x.edu')")
+
+    def test_bad_addresses_are_rejected(self):
+        for bad in [None, "", "x" * 65, "1.2.3.4 ", "1.2\t3", "1.2\n3", "1.2\x003"]:
+            with self.subTest(ip=repr(bad)):
+                self.assertRejected("INSERT INTO failed_logins (email, ip) VALUES ('maya@x.edu', ?)", (bad,))
+
+    def test_the_address_can_never_be_edited(self):
+        # Changing it would move failures off one computer and end its lockout.
+        self.add()
+        self.assertRejected("UPDATE failed_logins SET ip = '198.51.100.1'")
+
+    def test_rows_older_than_a_day_can_be_deleted(self):
+        # The 30-day cleanup in app.py relies on this.
+        self.add(ago="-2 days")
+        self.add(ago="-31 days")
+        self.db.execute(f"DELETE FROM failed_logins WHERE created_at < {AGO}", ("-1 day",))
+        self.assertEqual(self.value("SELECT count(*) FROM failed_logins"), 0)
+
+    def test_rows_under_a_day_old_can_never_be_deleted(self):
+        # Deleting recent failures would quietly end a lockout.
+        for ago in ["-0 seconds", "-15 minutes", "-23 hours"]:
+            with self.subTest(ago=ago):
+                self.add(ago=ago)
+                self.assertRejected("DELETE FROM failed_logins")
+
+    def test_one_recent_row_blocks_a_delete_that_includes_old_rows(self):
+        # The whole statement is refused, so nothing at all is deleted.
+        self.add(ago="-31 days")
+        self.add(ago="-1 minute")
+        self.assertRejected("DELETE FROM failed_logins")
+        self.assertEqual(self.value("SELECT count(*) FROM failed_logins"), 2)
+
+    def test_counting_by_computer_uses_an_index(self):
+        sql = "EXPLAIN QUERY PLAN SELECT count(*) FROM failed_logins WHERE ip = ? AND created_at > ?"
+        plan = " ".join(str(row) for row in self.db.execute(sql, ("1.2.3.4", "x")))
+        self.assertIn("failed_logins_by_ip_and_time", plan)
+
+    def test_cleanup_uses_an_index(self):
+        sql = "EXPLAIN QUERY PLAN DELETE FROM failed_logins WHERE created_at < ?"
+        plan = " ".join(str(row) for row in self.db.execute(sql, ("x",)))
+        self.assertIn("failed_logins_by_time", plan)
+
+
+class TestSignupAttempts(unittest.TestCase):
+    """signup_attempts: what the sign-up limit counts. Same safety rules as failed_logins."""
+
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.db.executescript(SCHEMA_PATH.read_text())
+
+    def tearDown(self):
+        self.db.close()
+
+    def value(self, sql, params=()):
+        return self.db.execute(sql, params).fetchone()[0]
+
+    def assertRejected(self, sql, params=()):
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(sql, params)
+
+    def add(self, outcome="created", ip="203.0.113.7", ago="-0 seconds"):
+        self.db.execute(
+            f"INSERT INTO signup_attempts (outcome, ip, created_at, updated_at) VALUES (?, ?, {AGO}, {AGO})",
+            (outcome, ip, ago, ago),
+        )
+
+    def test_both_outcomes_are_recorded_with_a_utc_time(self):
+        self.add("created")
+        self.add("email_taken")
+        self.assertEqual(self.value("SELECT count(*) FROM signup_attempts"), 2)
+        self.assertRegex(self.value("SELECT created_at FROM signup_attempts LIMIT 1"),
+                         r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+    def test_the_three_outcomes_are_allowed(self):
+        # 'wrong_code' was added for setup codes typed on the child login setup page (step 4).
+        for outcome in ["created", "email_taken", "wrong_code"]:
+            with self.subTest(outcome=outcome):
+                self.add(outcome)
+        self.assertEqual(self.value("SELECT count(*) FROM signup_attempts"), 3)
+
+    def test_only_the_three_outcomes_are_allowed(self):
+        for bad in ["failed", "Created", "", None, "Wrong_code", "wrong code"]:
+            with self.subTest(outcome=bad):
+                self.assertRejected("INSERT INTO signup_attempts (outcome, ip) VALUES (?, '1.2.3.4')", (bad,))
+
+    def test_bad_addresses_are_rejected(self):
+        for bad in [None, "", "x" * 65, "1.2.3.4 ", "1.2\n3", "1.2\x003"]:
+            with self.subTest(ip=repr(bad)):
+                self.assertRejected("INSERT INTO signup_attempts (outcome, ip) VALUES ('created', ?)", (bad,))
+
+    def test_bad_times_are_rejected(self):
+        for bad in ["yesterday", "2026-12-01 10:00:00", ""]:
+            with self.subTest(time=bad):
+                self.assertRejected(
+                    "INSERT INTO signup_attempts (outcome, ip, created_at, updated_at) VALUES ('created', '1.2.3.4', ?, ?)",
+                    (bad, bad),
+                )
+
+    def test_never_edited(self):
+        self.add()
+        self.assertRejected("UPDATE signup_attempts SET created_at = '2000-01-01T00:00:00Z'")
+        self.assertRejected("UPDATE signup_attempts SET ip = '198.51.100.1'")
+        self.assertRejected("UPDATE signup_attempts SET outcome = 'email_taken'")
+
+    def test_recent_rows_can_never_be_deleted(self):
+        # Otherwise the hourly limit could be reset by deleting rows.
+        self.add(ago="-59 minutes")
+        self.assertRejected("DELETE FROM signup_attempts")
+
+    def test_rows_older_than_a_day_can_be_deleted(self):
+        self.add(ago="-31 days")
+        self.db.execute("DELETE FROM signup_attempts")
+        self.assertEqual(self.value("SELECT count(*) FROM signup_attempts"), 0)
+
+    def test_no_email_or_account_is_stored(self):
+        # The limit only needs the computer and the time, so nothing else is kept.
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(signup_attempts)")}
+        self.assertEqual(columns, {"id", "outcome", "ip", "created_at", "updated_at"})
+
+    def test_counting_by_computer_uses_an_index(self):
+        sql = "EXPLAIN QUERY PLAN SELECT count(*) FROM signup_attempts WHERE ip = ? AND created_at > ?"
+        plan = " ".join(str(row) for row in self.db.execute(sql, ("1.2.3.4", "x")))
+        self.assertIn("signup_attempts_by_ip_and_time", plan)
 
 if __name__ == "__main__":
     unittest.main()

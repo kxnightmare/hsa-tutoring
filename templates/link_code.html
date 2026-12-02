@@ -1,0 +1,33 @@
+{#
+  link_code.html: shows a brand-new link code, exactly once (milestone 4 follow-up).
+  Only the scrambled code is stored, so this is the only time it can be shown. Reloading makes a new one.
+  Receives: code (like K7QM-4XRP), student (first and last name), expires_at (UTC text), for_self (True when a
+  student made a code for their own account), and student_id (for the Cancel button).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Link code | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Link code</h1>
+
+    {% if for_self %}
+        <p>Give this code to a parent or guardian. They enter it after logging in, under Account, "Link an existing child".</p>
+    {% else %}
+        <p>Give this code to another parent or guardian of {{ student.first_name }} {{ student.last_name }}.
+           They enter it after logging in, under Account, "Link an existing child".</p>
+    {% endif %}
+
+    {# aria-label spells out the code for screen readers, which may otherwise read it as a word. #}
+    <p class="link-code" aria-label="Code: {{ code | list | join(' ') }}">{{ code }}</p>
+
+    <p class="muted">Works once, until {{ expires_at | boston_time }} (Boston time). This page is the only place it is shown, so write it down or send it now.</p>
+    <p class="muted">Anyone with this code can link to {% if for_self %}this account{% else %}{{ student.first_name }}{% endif %}, so only share it with a parent or guardian.</p>
+
+    <form class="inline-form" method="post" action="{{ url_for('cancel_link_code', student_id=student_id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">Cancel this code</button>
+    </form>
+
+    <p><a href="{{ url_for('account') }}">Back to Account</a></p>
+{% endblock %}

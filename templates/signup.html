@@ -21,5 +21,8 @@
         </a>
     </div>
 
+    {# For a student whose parent already manages their account: same account, now with their own login. #}
+    <p class="muted">Have a setup code from a parent? <a href="{{ url_for('setup_login') }}">I have a setup code</a></p>
+
     <p class="muted">Already registered? <a href="{{ url_for('login') }}">Log in</a></p>
 {% endblock %}

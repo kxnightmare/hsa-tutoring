@@ -1,7 +1,7 @@
 {#
   signup_parent.html: a parent or guardian creates their own account.
   Children are added in the welcome step right after, so this form only asks about the parent.
-  Receives: values (what was typed) and errors (messages per field).
+  Receives: values (what was typed), errors (messages per field), and limit_error (the sign-up limit message, if reached).
 #}
 {% extends "layout.html" %}
 
@@ -11,7 +11,10 @@
     <h1>Parent or guardian sign-up</h1>
     <p class="muted">Children are added in the next step. One account covers all of them.</p>
 
-    {% if errors %}
+    {# limit_error: this computer reached the sign-up limit. Nothing typed was checked, so no field has details. #}
+    {% if limit_error %}
+        <p class="form-error" role="alert">{{ limit_error }}</p>
+    {% elif errors %}
         <p class="form-error" role="alert">Some fields need fixing. Details are below each one.</p>
     {% endif %}
 

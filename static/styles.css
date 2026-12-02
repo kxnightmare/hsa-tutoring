@@ -538,3 +538,23 @@ body {
     float: right;
     color: #a51c30;
 }
+
+/* A small form that holds a single button (like "Log out everywhere else" on Account). */
+.inline-form {
+    margin: 0.5rem 0 0.25rem;
+}
+
+/* A link code, shown large and spaced out so it is easy to read aloud or copy by hand. */
+.link-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 2rem;
+    letter-spacing: 0.15em;
+    font-weight: 700;
+    margin: 1rem 0;
+}
+
+/* The child's name on the confirm-link page. */
+.confirm-name {
+    font-size: 1.25rem;
+    font-weight: 600;
+}

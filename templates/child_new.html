@@ -17,6 +17,9 @@
         <p><a href="{{ url_for('account') }}">Back to Account</a></p>
     {% else %}
         <p class="muted">Each child gets their own sessions and packages. More children can be added after this one.</p>
+        {# Adding a child who already has an account would make a second copy and split their hours. #}
+        <p class="reminder">Already has an HSA Tutoring account? Do not add them again here.
+           <a href="{{ url_for('link_child') }}">Link an existing child</a> with a link code instead.</p>
 
         {% if errors %}
             <p class="form-error" role="alert">Some fields need fixing. Details are below each one.</p>

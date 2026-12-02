@@ -1,0 +1,27 @@
+{#
+  setup_code.html: shows a brand-new setup code, exactly once (milestone 4 follow-up).
+  The child types it on the "Set up my login" page with their own email and password.
+  Receives: code (like K7QM-4XRP), student (first and last name), expires_at (UTC text), and student_id.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Setup code | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Setup code for {{ student.first_name }}</h1>
+
+    <p>Give this code to {{ student.first_name }}. On the sign-up page, {{ student.first_name }} chooses
+       "I have a setup code" and types it with their own email and a password only they know.</p>
+
+    <p class="link-code" aria-label="Code: {{ code | list | join(' ') }}">{{ code }}</p>
+
+    <p class="muted">Works once, until {{ expires_at | boston_time }} (Boston time). This page is the only place it is shown.</p>
+    <p class="muted">{{ student.first_name }} keeps every session, package, and answer, and this account stays linked.</p>
+
+    <form class="inline-form" method="post" action="{{ url_for('cancel_setup_code', student_id=student_id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">Cancel this code</button>
+    </form>
+
+    <p><a href="{{ url_for('account') }}">Back to Account</a></p>
+{% endblock %}

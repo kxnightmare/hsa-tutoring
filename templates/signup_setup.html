@@ -1,0 +1,52 @@
+{#
+  signup_setup.html: a child whose parent manages their account sets up their own login (milestone 4 follow-up).
+  Receives: values (the code and email that were typed), errors (messages per field), and limit_error
+  (the sign-up limit message, if reached). Passwords are never sent back.
+#}
+{% extends "layout.html" %}
+{% from "form_macros.html" import field_errors, described_by %}
+
+{% block title %}Set up my login | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Set up my login</h1>
+    <p class="muted">For a student whose parent or guardian already manages their account. The parent makes a
+       setup code under Account. Every session and package stays on the same account.</p>
+
+    {% if limit_error %}
+        <p class="form-error" role="alert">{{ limit_error }}</p>
+    {% elif errors %}
+        <p class="form-error" role="alert">Some fields need fixing. Details are below each one.</p>
+    {% endif %}
+
+    <form class="auth-form" method="post" action="{{ url_for('setup_login') }}" novalidate>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        <label for="code">Setup code</label>
+        <input id="code" name="code" type="text" value="{{ values.get('code', '') }}" autocomplete="off"
+               autocapitalize="characters" spellcheck="false" maxlength="20" placeholder="K7QM-4XRP" required autofocus
+               {{- described_by(errors, 'code') }}>
+        {{ field_errors(errors, 'code') }}
+
+        <label for="email">My email</label>
+        <input id="email" name="email" type="email" value="{{ values.get('email', '') }}" autocomplete="email"
+               maxlength="254" required{{ described_by(errors, 'email') }}>
+        {{ field_errors(errors, 'email') }}
+
+        <label for="password">My password</label>
+        <p class="form-hint" id="password-rules">At least 10 characters, with at least one number and one symbol (like ! or #).</p>
+        <input id="password" name="password" type="password" autocomplete="new-password"
+               minlength="10" maxlength="1000" required aria-describedby="password-rules{% if errors.get('password') %} password-errors{% endif %}"
+               {%- if errors.get('password') %} aria-invalid="true"{% endif %}>
+        {{ field_errors(errors, 'password') }}
+
+        <label for="confirm_password">Confirm password</label>
+        <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password"
+               maxlength="1000" required{{ described_by(errors, 'confirm_password') }}>
+        {{ field_errors(errors, 'confirm_password') }}
+
+        <button type="submit">Set up my login</button>
+    </form>
+
+    <p class="muted"><a href="{{ url_for('signup') }}">Back</a></p>
+{% endblock %}

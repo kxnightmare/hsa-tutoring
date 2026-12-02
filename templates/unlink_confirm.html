@@ -1,0 +1,27 @@
+{#
+  unlink_confirm.html: the confirm step before a parent link ends (milestone 4 follow-up).
+  Used by "Stop managing" (a parent) and "Remove" (a student). Nothing changes until the button is pressed.
+  Receives: heading, explanation, allowed (False hides the button), error (a message, or None),
+  button (its label), and action (where the form posts).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Confirm | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>{{ heading }}</h1>
+
+    {% if error %}
+        <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+
+    {% if allowed %}
+        <p>{{ explanation }}</p>
+        <form class="inline-form" method="post" action="{{ action }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit">{{ button }}</button>
+        </form>
+    {% endif %}
+
+    <p><a href="{{ url_for('account') }}">Back to Account</a></p>
+{% endblock %}

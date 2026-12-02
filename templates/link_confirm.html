@@ -1,0 +1,28 @@
+{#
+  link_confirm.html: the confirm step after a parent types a working code (Budom's decision).
+  Nothing has been saved yet. Confirm sends the code again, and the server checks everything again.
+  Receives: student (first_name, last_name, graduation_year) and code (the cleaned-up code, for the hidden field).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Confirm link | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Link this child?</h1>
+
+    <p class="confirm-name">
+        {{ student.first_name }} {{ student.last_name }}
+        {% if student.graduation_year %}<span class="muted">· Class of {{ student.graduation_year }}</span>{% endif %}
+    </p>
+    <p class="muted">After linking, this account can manage {{ student.first_name }}'s tutoring, and {{ student.first_name }}
+       keeps every session and package. If this is the wrong person, cancel and ask for the right code.</p>
+
+    <form class="inline-form" method="post" action="{{ url_for('link_child') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="code" value="{{ code }}">
+        <input type="hidden" name="step" value="confirm">
+        <button type="submit">Confirm and link</button>
+    </form>
+
+    <p><a href="{{ url_for('account') }}">Cancel</a></p>
+{% endblock %}

@@ -34,6 +34,9 @@ from flask import Flask, abort, flash, g, redirect, render_template, request, se
 # was made and compares the two. generate_password_hash makes a hash (used once below for timing).
 from werkzeug.security import check_password_hash, generate_password_hash
 
+# ProxyFix (also from werkzeug) reads a visitor's real address when the site runs behind a proxy (see below).
+from werkzeug.middleware.proxy_fix import ProxyFix
+
 # CSRFProtect (from Flask-WTF) checks a secret token on every form submission.
 # CSRF ("cross-site request forgery") is when another website tricks a logged-in visitor's browser
 # into submitting a form here. The browser sends the login cookie automatically, so without a token
@@ -50,9 +53,13 @@ from auth import (
     MAX_PASSWORD_LENGTH,
     email_problem,
     graduation_years,
+    hash_link_code,
+    ip_key,
     is_safe_next,
     name_problem,
+    new_link_code,
     normalize_email,
+    normalize_link_code,
     password_problems,
 )
 
@@ -102,6 +109,40 @@ app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE") ==
 
 # How long "Keep me signed in" lasts. Without that box ticked, the login ends when the browser closes.
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
+
+# --- Visitor addresses behind a proxy ---
+# Rate limits count by the visitor's IP address. On a real server, a proxy (a server in front of this one) usually
+# passes every request along, so each request seems to come from the proxy. The proxy writes the real address
+# into a header called X-Forwarded-For. Anyone can send that header too, so it is only trusted for as many
+# proxies as really sit in front of the site. TRUSTED_PROXY_COUNT in .env says how many: 0 (the default, right
+# for the laptop) ignores the header completely. Too high a number would let visitors pick their own address
+# and dodge every limit; too low would make everyone look like the proxy and share one limit.
+MAX_TRUSTED_PROXIES = 5
+
+
+def trusted_proxy_count(text):
+    """Read TRUSTED_PROXY_COUNT: a whole number from 0 to MAX_TRUSTED_PROXIES. Empty or missing means 0."""
+    text = (text or "").strip()
+    if not text:
+        return 0
+    message = f"TRUSTED_PROXY_COUNT must be a whole number from 0 to {MAX_TRUSTED_PROXIES}."
+    # int() refuses "1.5" and "two" with a ValueError, which becomes the clear message above.
+    try:
+        count = int(text)
+    except ValueError:
+        raise RuntimeError(message) from None
+    # Negative numbers and numbers above the maximum are whole numbers, so they are checked separately.
+    if not 0 <= count <= MAX_TRUSTED_PROXIES:
+        raise RuntimeError(message)
+    return count
+
+
+# A wrong setting stops the app at startup with a clear message, instead of quietly breaking the limits.
+PROXY_COUNT = trusted_proxy_count(os.environ.get("TRUSTED_PROXY_COUNT"))
+if PROXY_COUNT:
+    # x_for is how many proxies' X-Forwarded-For entries to trust. ProxyFix then sets request.remote_addr
+    # to the real visitor's address.
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=PROXY_COUNT)
 
 
 # A "route" connects a URL to a Python function.
@@ -566,10 +607,27 @@ def tutor_profile(tutor_id):
 # Accounts and login (milestone 4)
 # ============================================================
 
-# Rate limiting: after MAX_FAILED_LOGINS wrong tries for one email within LOCKOUT_MINUTES,
-# the login page stops checking passwords for that email until the oldest failure is old enough.
+# Rate limiting (Budom's decisions). Within LOCKOUT_MINUTES, the login page stops checking passwords after:
+#   MAX_FAILED_LOGINS failures for one email from one computer. Counting per computer means a stranger
+#     who types someone's email wrong only locks it on the stranger's own computer, not everywhere.
+#   MAX_FAILED_LOGINS_PER_EMAIL failures for one email from anywhere, so spreading guesses across
+#     many computers still runs into a wall.
+#   MAX_FAILED_LOGINS_PER_IP failures from one computer across all emails, so trying one common password
+#     on many emails stops too. It is high because a whole dorm or household can share one address.
+# The lock ends once the failures are older than LOCKOUT_MINUTES.
 MAX_FAILED_LOGINS = 5
+MAX_FAILED_LOGINS_PER_EMAIL = 50
+MAX_FAILED_LOGINS_PER_IP = 100
 LOCKOUT_MINUTES = 15
+
+# Rate limiting for sign-up (Budom's decision): one computer gets at most MAX_SIGNUPS_PER_IP accounts created
+# or "email already exists" answers in SIGNUP_WINDOW_MINUTES.
+MAX_SIGNUPS_PER_IP = 10
+SIGNUP_WINDOW_MINUTES = 60
+
+# Failed logins and sign-up attempts hold IP addresses, which are personal data, so they are deleted once
+# they are this many days old (Budom's decision). The database refuses to delete anything under a day old.
+RECORD_KEEP_DAYS = 30
 
 # One message for every kind of failed login: unknown email, wrong password, or a deactivated account.
 # A more specific message ("no account with that email") would let anyone test which emails are customers.
@@ -590,8 +648,77 @@ LOGIN_STATUSES = ("active", "inactive")
 # would give away "this email has no account", even with the same error message.
 DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(32))
 
-# The failed-login count for one email since a cutoff time (uses the failed_logins_by_email_and_time index).
+# The three failed-login counts since a cutoff time. Each one uses an index from schema.sql.
 RECENT_FAILURES_SQL = "SELECT count(*) AS n FROM failed_logins WHERE email = ? AND created_at > ?"
+RECENT_FAILURES_FROM_IP_FOR_EMAIL_SQL = (
+    "SELECT count(*) AS n FROM failed_logins WHERE email = ? AND ip = ? AND created_at > ?"
+)
+RECENT_FAILURES_FROM_IP_SQL = "SELECT count(*) AS n FROM failed_logins WHERE ip = ? AND created_at > ?"
+
+# Sign-up attempts from one computer since a cutoff time.
+RECENT_SIGNUPS_FROM_IP_SQL = "SELECT count(*) AS n FROM signup_attempts WHERE ip = ? AND created_at > ?"
+
+
+def client_ip():
+    """The current visitor's computer, as the key the rate limits count by (see auth.ip_key)."""
+    # remote_addr is the address the request came from (the real visitor's, once ProxyFix has run).
+    return ip_key(request.remote_addr)
+
+
+def delete_old_records(con):
+    """Delete failed logins, sign-up attempts, and wrong link codes older than RECORD_KEEP_DAYS (they hold IP addresses).
+
+    Runs each time a new row is recorded, so cleanup happens on its own and nobody has to remember it.
+    The created_at indexes keep it quick: the database jumps straight to the old rows.
+    """
+    cutoff = (utc_now() - timedelta(days=RECORD_KEEP_DAYS)).strftime(UTC_FORMAT)
+    con.execute("DELETE FROM failed_logins WHERE created_at < ?", (cutoff,))
+    con.execute("DELETE FROM signup_attempts WHERE created_at < ?", (cutoff,))
+    con.execute("DELETE FROM link_code_failures WHERE created_at < ?", (cutoff,))
+
+
+def record_failed_login(email, ip):
+    """Record one wrong password for this email and computer (the login page and the change-password page)."""
+    # One transaction, so the new failure and the cleanup of old ones are saved together.
+    # The time comes from utc_now() (not the database's clock) so the lockout count and this record
+    # always agree, and tests can move the clock.
+    now_text = utc_now().strftime(UTC_FORMAT)
+    with db.transaction() as con:
+        con.execute(
+            "INSERT INTO failed_logins (email, ip, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (email, ip, now_text, now_text),
+        )
+        delete_old_records(con)
+
+
+def login_is_locked(email, ip):
+    """True if any of the three login limits has been reached for this email and computer."""
+    # The cutoff time is worked out in Python with utc_now(), so tests can move the clock.
+    cutoff = (utc_now() - timedelta(minutes=LOCKOUT_MINUTES)).strftime(UTC_FORMAT)
+    from_this_ip = db.query(RECENT_FAILURES_FROM_IP_FOR_EMAIL_SQL, (email, ip, cutoff), one=True)["n"]
+    for_this_email = db.query(RECENT_FAILURES_SQL, (email, cutoff), one=True)["n"]
+    from_this_computer = db.query(RECENT_FAILURES_FROM_IP_SQL, (ip, cutoff), one=True)["n"]
+    return (
+        from_this_ip >= MAX_FAILED_LOGINS
+        or for_this_email >= MAX_FAILED_LOGINS_PER_EMAIL
+        or from_this_computer >= MAX_FAILED_LOGINS_PER_IP
+    )
+
+
+def signup_is_limited(ip):
+    """True if this computer has reached the sign-up limit for the current window."""
+    cutoff = (utc_now() - timedelta(minutes=SIGNUP_WINDOW_MINUTES)).strftime(UTC_FORMAT)
+    return db.query(RECENT_SIGNUPS_FROM_IP_SQL, (ip, cutoff), one=True)["n"] >= MAX_SIGNUPS_PER_IP
+
+
+def record_signup_attempt(con, outcome, ip):
+    """Record one sign-up outcome ('created' or 'email_taken') for the limit, then clean out old rows."""
+    now_text = utc_now().strftime(UTC_FORMAT)
+    con.execute(
+        "INSERT INTO signup_attempts (outcome, ip, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        (outcome, ip, now_text, now_text),
+    )
+    delete_old_records(con)
 
 
 @app.before_request
@@ -617,13 +744,21 @@ def load_logged_in_user():
     # So a deactivated account is logged out on its very next click, not when the cookie expires.
     # "email IS NOT NULL" makes sure a child with no login of their own can never be a logged-in user.
     user = db.query(
-        "SELECT id, role, first_name FROM users WHERE id = ? AND status IN (?, ?) AND email IS NOT NULL",
+        "SELECT id, role, first_name, session_version FROM users WHERE id = ? AND status IN (?, ?) AND email IS NOT NULL",
         (user_id, *LOGIN_STATUSES),
         one=True,
     )
 
     if user is None:
         # The account is gone, deactivated, or the id is junk: throw the whole cookie away.
+        session.clear()
+        return
+
+    # The cookie must carry the account's current session_version. After a password change or
+    # "Log out everywhere else", the account's number went up, so every older cookie fails here.
+    # A cookie with no number at all (or a non-number) fails too. "is not" with type() refuses True and 1.0.
+    cookie_version = session.get("session_version")
+    if type(cookie_version) is not int or cookie_version != user["session_version"]:
         session.clear()
         return
 
@@ -636,6 +771,12 @@ def start_logged_in_session(user_id, remember):
     # before login ("session fixation"), it does not survive into the logged-in session.
     session.clear()
     session["user_id"] = user_id
+
+    # The account's current session_version goes into the cookie, so this login keeps working
+    # until the next password change or "Log out everywhere else".
+    session["session_version"] = db.query(
+        "SELECT session_version FROM users WHERE id = ?", (user_id,), one=True
+    )["session_version"]
 
     # permanent = True keeps the cookie for PERMANENT_SESSION_LIFETIME (30 days).
     # permanent = False makes it a "browser session" cookie that disappears when the browser closes.
@@ -696,11 +837,9 @@ def login():
     ):
         return render_login(LOGIN_ERROR, "", next_url, 401)
 
-    # Rate limiting: count this email's failures in the last LOCKOUT_MINUTES.
-    # The cutoff time is worked out in Python with utc_now(), so tests can move the clock.
-    cutoff = (utc_now() - timedelta(minutes=LOCKOUT_MINUTES)).strftime(UTC_FORMAT)
-    recent_failures = db.query(RECENT_FAILURES_SQL, (email, cutoff), one=True)["n"]
-    if recent_failures >= MAX_FAILED_LOGINS:
+    # Rate limiting: check the three limits for this email and this computer.
+    ip = client_ip()
+    if login_is_locked(email, ip):
         # Locked: the password is not even checked, so guessing gets nowhere. Nothing new is recorded,
         # so the lock ends LOCKOUT_MINUTES after the failures, instead of being stretched by every try.
         # This happens the same way for emails with and without an account, so it reveals nothing.
@@ -723,13 +862,7 @@ def login():
     # Success needs all three: a real account, the right password, and a status that may log in.
     if not (user and password_matches and user["status"] in LOGIN_STATUSES):
         # Record the failure, then show the one shared error message.
-        # The time comes from utc_now() (not the database's clock) so the lockout count above and this
-        # record always agree, and tests can move the clock.
-        now_text = utc_now().strftime(UTC_FORMAT)
-        db.execute(
-            "INSERT INTO failed_logins (email, created_at, updated_at) VALUES (?, ?, ?)",
-            (email, now_text, now_text),
-        )
+        record_failed_login(email, ip)
         return render_login(LOGIN_ERROR, email, next_url, 401)
 
     # --- Logged in ---
@@ -908,9 +1041,22 @@ def account():
     # A student's own graduation year (if a profile exists) and welcome answers (if given).
     profile = None
     intake = None
+    parents = []
+    my_code_expires = None
     if me["role"] == "student":
         profile = db.query("SELECT graduation_year FROM student_profiles WHERE user_id = ?", (me["id"],), one=True)
         intake = account_intake_summary(me["id"])
+        # The parents who can act for this student (active links only), so the student always knows who has access.
+        parents = db.query(
+            """
+            SELECT users.id, users.first_name, users.last_name FROM parent_students
+            JOIN users ON users.id = parent_students.parent_id
+            WHERE parent_students.student_id = ? AND parent_students.status = 'active'
+            ORDER BY parent_students.created_at, users.id
+            """,
+            (me["id"],),
+        )
+        my_code_expires = active_link_code_expiry(me["id"])
 
     # A parent's children: only ACTIVE links, oldest link first. Each child also passes can_act_for,
     # so this list can never show a child the parent is not allowed to act for.
@@ -919,7 +1065,8 @@ def account():
         rows = db.query(
             """
             SELECT users.id, users.first_name, users.last_name, student_profiles.graduation_year,
-                   student_intake.student_id IS NOT NULL AS has_intake
+                   student_intake.student_id IS NOT NULL AS has_intake,
+                   users.email IS NULL AS no_login
             FROM parent_students
             JOIN users ON users.id = parent_students.student_id
             LEFT JOIN student_profiles ON student_profiles.user_id = users.id
@@ -929,7 +1076,11 @@ def account():
             """,
             (me["id"],),
         )
-        children = [row for row in rows if can_act_for(row["id"])]
+        # dict(row) makes each row editable, so the child's active link code (if any) can be added.
+        children = [dict(row) for row in rows if can_act_for(row["id"])]
+        for child in children:
+            child["code_expires"] = active_link_code_expiry(child["id"]) if child["no_login"] else None
+            child["setup_expires"] = active_setup_code_expiry(child["id"]) if child["no_login"] else None
 
     return render_template(
         "account.html",
@@ -937,9 +1088,603 @@ def account():
         role_label=ROLE_LABELS.get(me["role"], me["role"]),
         profile=profile,
         intake=intake,
+        parents=parents,
+        my_code_expires=my_code_expires,
         children=children,
         can_add_child=me["role"] == "parent" and active_child_count(me["id"]) < MAX_CHILDREN,
     )
+
+
+# ============================================================
+# Change password and "Log out everywhere else" (milestone 4 follow-up, Budom's decisions)
+#   /account/password      its own page: current password, then the new one twice
+#   /account/logout-others a button on Account that ends every other login without changing the password
+# Both add 1 to session_version, which ends every other browser's login on its next click.
+# ============================================================
+
+CURRENT_PASSWORD_MISSING_ERROR = "Enter the current password."
+CURRENT_PASSWORD_WRONG_ERROR = "The current password is incorrect."
+NEW_PASSWORD_SAME_ERROR = "The new password must be different from the current one."
+
+
+def end_other_logins(con, user_id):
+    """Add 1 to this account's session_version and keep THIS browser logged in. Runs inside a transaction.
+
+    Every other browser still carries the old number, so load_logged_in_user logs it out on its next click.
+    """
+    con.execute("UPDATE users SET session_version = session_version + 1 WHERE id = ?", (user_id,))
+    new_version = con.execute("SELECT session_version FROM users WHERE id = ?", (user_id,)).fetchone()[0]
+    # This browser gets the new number, so it is the one login that survives.
+    # session.permanent is left alone, so "Keep me signed in" carries on as it was.
+    session["session_version"] = new_version
+
+
+@app.route("/account/password", methods=["GET", "POST"])
+@login_required
+def change_password():
+    def show(errors, status=200, lock_error=None):
+        return render_template("change_password.html", errors=errors, lock_error=lock_error), status
+
+    if request.method == "GET":
+        return show({})
+
+    # The logged-in account's email (for the lockout count) and its current hash. Never sent to the page.
+    me = db.query("SELECT email, password_hash FROM users WHERE id = ?", (g.user["id"],), one=True)
+    ip = client_ip()
+
+    # Budom's decision: wrong current passwords count toward the login limits. Without this, someone who
+    # finds a logged-in laptop could guess the password here forever. Once locked, nothing is checked at all.
+    if login_is_locked(me["email"], ip):
+        return show({}, 429, LOCKOUT_ERROR)
+
+    current = request.form.get("current_password", "")
+    new = request.form.get("new_password", "")
+    confirm = request.form.get("confirm_password", "")
+    errors = {}
+
+    # The new password follows the same rules as sign-up (auth.password_problems).
+    problems = password_problems(new)
+    if problems:
+        errors["new_password"] = problems
+    if new != confirm:
+        errors["confirm_password"] = [PASSWORD_MISMATCH_ERROR]
+
+    # The current password. An empty box is a slip, not a guess, so it is not recorded.
+    # A huge one is never hashed (hashing is slow on purpose) and simply counts as wrong.
+    if not current:
+        errors["current_password"] = [CURRENT_PASSWORD_MISSING_ERROR]
+    elif len(current) > MAX_PASSWORD_LENGTH or not check_password_hash(me["password_hash"], current):
+        errors["current_password"] = [CURRENT_PASSWORD_WRONG_ERROR]
+        record_failed_login(me["email"], ip)
+    elif not problems and check_password_hash(me["password_hash"], new):
+        # Only checked once the current password is right, so this message never helps a guesser.
+        errors["new_password"] = [NEW_PASSWORD_SAME_ERROR]
+
+    if errors:
+        # 400: nothing changed. No password is ever sent back to the page.
+        return show(errors, 400)
+
+    # Hash first (slow on purpose), then save the new hash and end other logins together:
+    # if either write failed, neither would be saved.
+    new_hash = generate_password_hash(new)
+    with db.transaction() as con:
+        con.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, g.user["id"]))
+        end_other_logins(con, g.user["id"])
+
+    flash("Password changed. Every other browser has been logged out.")
+    return redirect(url_for("account"))
+
+
+# POST only (a button in a small form), for the same reason as logout: a link could be triggered by
+# another website. CSRFProtect checks its token.
+@app.route("/account/logout-others", methods=["POST"])
+@login_required
+def logout_others():
+    with db.transaction() as con:
+        end_other_logins(con, g.user["id"])
+    flash("Logged out of every other browser.")
+    return redirect(url_for("account"))
+
+
+# ============================================================
+# Link codes (milestone 4 follow-up, Budom's decisions): linking a parent to a student who already exists,
+# instead of "Add a child" making a duplicate.
+#   POST /students/<id>/link-code         make a code (the student themself, or a parent of a child with no login)
+#   POST /students/<id>/link-code/cancel  call off the active code
+#   /children/link                        a parent types a code, sees who it links, and confirms
+# A code works once, for LINK_CODE_HOURS. Only its scrambled form is stored, so it is shown exactly once.
+# ============================================================
+
+LINK_CODE_HOURS = 24
+
+# Wrong codes allowed in LINK_CODE_WINDOW_MINUTES, per parent account and per computer.
+MAX_WRONG_LINK_CODES_PER_PARENT = 10
+MAX_WRONG_LINK_CODES_PER_IP = 50
+LINK_CODE_WINDOW_MINUTES = 60
+
+LINK_CODE_FORMAT_ERROR = "Enter the 8-character code, like K7QM-4XRP."
+# One message for a code that never existed, expired, was used, or was cancelled, so a guesser learns nothing.
+LINK_CODE_WRONG_ERROR = "That code doesn't work. Check it, or ask for a new one."
+LINK_CODE_LOCKED_ERROR = "Too many wrong codes. Try again in an hour."
+LINK_ALREADY_ERROR = "This child is already linked to this account."
+
+
+def can_make_link_code(student_id):
+    """True if the logged-in person may make (or cancel) a link code for this student. Budom's rule:
+
+      - a student with their own login: only that student, so they agree to every parent who gets access.
+      - a child with no login: a parent who manages them (can_act_for checks the active link).
+      - nobody else, including admins (admin tools come in milestone 8).
+    The database checks the same rule again (the link_codes_who_can_create trigger).
+    """
+    if not can_act_for(student_id):
+        return False
+    student = db.query("SELECT email FROM users WHERE id = ?", (student_id,), one=True)
+    if g.user["role"] == "student":
+        # can_act_for already made sure a student only reaches themself.
+        return student["email"] is not None
+    if g.user["role"] == "parent":
+        return student["email"] is None
+    return False
+
+
+def active_link_code_expiry(student_id):
+    """When this student's active, unexpired code stops working (UTC text), or None if there is none."""
+    row = db.query(
+        "SELECT expires_at FROM link_codes WHERE student_id = ? AND status = 'active' AND expires_at > ?",
+        (student_id, utc_now().strftime(UTC_FORMAT)),
+        one=True,
+    )
+    return row["expires_at"] if row else None
+
+
+def find_usable_link_code(normalized_code):
+    """The code's row joined with the student's details, or None if the code cannot be used right now.
+
+    Usable means: the scrambled code matches, it is still active, it has not expired, the student is not
+    deactivated, and the rule about who made it still holds today. (A parent's code for a child stops
+    working if that parent's link ended, or if the child has since got a login of their own.)
+    """
+    row = db.query(
+        """
+        SELECT link_codes.id, link_codes.student_id, link_codes.created_by,
+               users.first_name, users.last_name, users.email, users.status,
+               student_profiles.graduation_year
+        FROM link_codes
+        JOIN users ON users.id = link_codes.student_id
+        LEFT JOIN student_profiles ON student_profiles.user_id = users.id
+        WHERE link_codes.code_hash = ? AND link_codes.status = 'active' AND link_codes.expires_at > ?
+        """,
+        (hash_link_code(normalized_code), utc_now().strftime(UTC_FORMAT)),
+        one=True,
+    )
+    if row is None or row["status"] == "deactivated":
+        return None
+    if row["created_by"] == row["student_id"]:
+        # Made by the student: still fine as long as they have a login.
+        return row if row["email"] is not None else None
+    # Made by a parent: only while the child has no login and that parent's link is still active.
+    still_linked = db.query(
+        "SELECT 1 FROM parent_students WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+        (row["created_by"], row["student_id"]),
+        one=True,
+    )
+    return row if row["email"] is None and still_linked else None
+
+
+def link_code_is_locked(parent_id, ip):
+    """True if this parent account or this computer has typed too many wrong codes recently."""
+    cutoff = (utc_now() - timedelta(minutes=LINK_CODE_WINDOW_MINUTES)).strftime(UTC_FORMAT)
+    by_parent = db.query(
+        "SELECT count(*) AS n FROM link_code_failures WHERE parent_id = ? AND created_at > ?", (parent_id, cutoff), one=True
+    )["n"]
+    by_ip = db.query(
+        "SELECT count(*) AS n FROM link_code_failures WHERE ip = ? AND created_at > ?", (ip, cutoff), one=True
+    )["n"]
+    return by_parent >= MAX_WRONG_LINK_CODES_PER_PARENT or by_ip >= MAX_WRONG_LINK_CODES_PER_IP
+
+
+def record_wrong_link_code(parent_id, ip):
+    """Record one wrong code for the limit, then clean out old records."""
+    now_text = utc_now().strftime(UTC_FORMAT)
+    with db.transaction() as con:
+        con.execute(
+            "INSERT INTO link_code_failures (parent_id, ip, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (parent_id, ip, now_text, now_text),
+        )
+        delete_old_records(con)
+
+
+@app.route("/students/<int:student_id>/link-code", methods=["POST"])
+@login_required
+def make_link_code(student_id):
+    # 404 for anyone not allowed, so changing the number in the address reveals nothing.
+    if not can_make_link_code(student_id):
+        abort(404)
+
+    code = new_link_code()
+    now = utc_now()
+    expires_at = (now + timedelta(hours=LINK_CODE_HOURS)).strftime(UTC_FORMAT)
+    now_text = now.strftime(UTC_FORMAT)
+
+    # One transaction: cancel any older active code, then save the new one (only ever one active code).
+    with db.transaction() as con:
+        con.execute("UPDATE link_codes SET status = 'cancelled' WHERE student_id = ? AND status = 'active'", (student_id,))
+        con.execute(
+            "INSERT INTO link_codes (student_id, created_by, code_hash, expires_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (student_id, g.user["id"], hash_link_code(normalize_link_code(code)), expires_at, now_text, now_text),
+        )
+
+    student = db.query("SELECT first_name, last_name FROM users WHERE id = ?", (student_id,), one=True)
+    # The page is the response to the POST (not a redirect), because the code is not stored anywhere it
+    # could be shown again. Reloading makes a fresh code, which cancels this one.
+    return render_template(
+        "link_code.html", code=code, student=student, expires_at=expires_at,
+        for_self=g.user["id"] == student_id, student_id=student_id,
+    )
+
+
+@app.route("/students/<int:student_id>/link-code/cancel", methods=["POST"])
+@login_required
+def cancel_link_code(student_id):
+    if not can_make_link_code(student_id):
+        abort(404)
+    with db.transaction() as con:
+        con.execute("UPDATE link_codes SET status = 'cancelled' WHERE student_id = ? AND status = 'active'", (student_id,))
+    flash("Link code cancelled.")
+    return redirect(url_for("account"))
+
+
+class LinkCodeAlreadyUsed(Exception):
+    """Raised inside the linking transaction when the code was used by someone else a moment earlier."""
+
+
+@app.route("/children/link", methods=["GET", "POST"])
+@role_required("parent")
+def link_child():
+    def show_form(error=None, status=200, code=""):
+        return render_template("link_child.html", error=error, code=code), status
+
+    if request.method == "GET":
+        return show_form()
+
+    ip = client_ip()
+    # Too many wrong codes: nothing is checked at all until the hour has passed.
+    if link_code_is_locked(g.user["id"], ip):
+        return show_form(LINK_CODE_LOCKED_ERROR, 429)
+
+    typed = request.form.get("code", "")
+    code = normalize_link_code(typed)
+    if not code:
+        # Not even the shape of a code (a typo, not a guess), so it is not recorded.
+        return show_form(LINK_CODE_FORMAT_ERROR, 400, typed[:20])
+
+    found = find_usable_link_code(code)
+    if found is None:
+        record_wrong_link_code(g.user["id"], ip)
+        return show_form(LINK_CODE_WRONG_ERROR, 400, typed[:20])
+
+    already = db.query(
+        "SELECT 1 FROM parent_students WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+        (g.user["id"], found["student_id"]),
+        one=True,
+    )
+    if already:
+        return show_form(LINK_ALREADY_ERROR, 400)
+    if active_child_count(g.user["id"]) >= MAX_CHILDREN:
+        return show_form(CHILD_LIMIT_ERROR, 400)
+
+    # First submit: show who the code links, with Confirm and Cancel (Budom's decision). Nothing is saved yet.
+    if request.form.get("step") != "confirm":
+        return render_template("link_confirm.html", student=found, code=code)
+
+    # Confirmed. One transaction: use up the code, then make (or bring back) the link.
+    now_text = utc_now().strftime(UTC_FORMAT)
+    try:
+        with db.transaction() as con:
+            # "AND status = 'active'" means only one parent can ever use a code, even two at the same moment:
+            # the second one updates no rows (rowcount 0), and everything is undone.
+            used = con.execute(
+                "UPDATE link_codes SET status = 'used', used_by = ?, used_at = ? WHERE id = ? AND status = 'active'",
+                (g.user["id"], now_text, found["id"]),
+            ).rowcount
+            if used != 1:
+                raise LinkCodeAlreadyUsed()
+            # A link that was removed before is switched back on, since link rows are never deleted.
+            con.execute(
+                "INSERT INTO parent_students (parent_id, student_id) VALUES (?, ?) "
+                "ON CONFLICT (parent_id, student_id) DO UPDATE SET status = 'active'",
+                (g.user["id"], found["student_id"]),
+            )
+    except LinkCodeAlreadyUsed:
+        return show_form(LINK_CODE_WRONG_ERROR, 400)
+
+    flash(f"Linked {found['first_name']}.")
+    return redirect(url_for("account"))
+
+
+# ============================================================
+# A child's own login, and removing links (milestone 4 follow-up, Budom's decisions)
+#   POST /students/<id>/setup-code          a parent makes a one-time setup code for a child with no login
+#   POST /students/<id>/setup-code/cancel   call it off
+#   /signup/setup                           the child types the code with their own email and password
+#   /students/<id>/stop-managing            a parent removes their own link (if someone else remains)
+#   /account/parents/<id>/remove            a student removes a parent from their account
+# The child keeps the same users row, so every session, package, and answer stays theirs.
+# ============================================================
+
+SETUP_CODE_WRONG_ERROR = "That setup code doesn't work. Check it, or ask the parent for a new one."
+# The other account might be a duplicate of this child (the TutorOcean problem), which only HSA can combine.
+SETUP_EMAIL_TAKEN_ERROR = "An account with this email already exists. Contact HSA to combine the two accounts."
+LAST_PARENT_ERROR = (
+    "This child has no login of their own and no other parent, so nobody could reach their account. "
+    "Set up a login for them first, or contact HSA."
+)
+
+
+def can_make_setup_code(student_id):
+    """True if the logged-in person may make (or cancel) a setup code: a linked parent, for a child with no login."""
+    if g.user is None or g.user["role"] != "parent" or not can_act_for(student_id):
+        return False
+    return db.query("SELECT email FROM users WHERE id = ?", (student_id,), one=True)["email"] is None
+
+
+def active_setup_code_expiry(student_id):
+    """When this child's active, unexpired setup code stops working (UTC text), or None."""
+    row = db.query(
+        "SELECT expires_at FROM login_setup_codes WHERE student_id = ? AND status = 'active' AND expires_at > ?",
+        (student_id, utc_now().strftime(UTC_FORMAT)),
+        one=True,
+    )
+    return row["expires_at"] if row else None
+
+
+def find_usable_setup_code(normalized_code):
+    """The code's row with the child's name, or None if it cannot be used right now.
+
+    Usable means: active, not expired, the child still has no login and is not deactivated, and the parent
+    who made it is still linked to the child.
+    """
+    row = db.query(
+        """
+        SELECT login_setup_codes.id, login_setup_codes.student_id, login_setup_codes.created_by,
+               users.first_name, users.email, users.status
+        FROM login_setup_codes
+        JOIN users ON users.id = login_setup_codes.student_id
+        WHERE login_setup_codes.code_hash = ? AND login_setup_codes.status = 'active' AND login_setup_codes.expires_at > ?
+        """,
+        (hash_link_code(normalized_code), utc_now().strftime(UTC_FORMAT)),
+        one=True,
+    )
+    if row is None or row["status"] == "deactivated" or row["email"] is not None:
+        return None
+    still_linked = db.query(
+        "SELECT 1 FROM parent_students WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+        (row["created_by"], row["student_id"]),
+        one=True,
+    )
+    return row if still_linked else None
+
+
+@app.route("/students/<int:student_id>/setup-code", methods=["POST"])
+@login_required
+def make_setup_code(student_id):
+    if not can_make_setup_code(student_id):
+        abort(404)
+
+    code = new_link_code()
+    now = utc_now()
+    expires_at = (now + timedelta(hours=LINK_CODE_HOURS)).strftime(UTC_FORMAT)
+    now_text = now.strftime(UTC_FORMAT)
+    with db.transaction() as con:
+        con.execute(
+            "UPDATE login_setup_codes SET status = 'cancelled' WHERE student_id = ? AND status = 'active'", (student_id,)
+        )
+        con.execute(
+            "INSERT INTO login_setup_codes (student_id, created_by, code_hash, expires_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (student_id, g.user["id"], hash_link_code(normalize_link_code(code)), expires_at, now_text, now_text),
+        )
+
+    student = db.query("SELECT first_name, last_name FROM users WHERE id = ?", (student_id,), one=True)
+    # Shown once, as the response to the POST (the code is not stored anywhere it could be shown again).
+    return render_template(
+        "setup_code.html", code=code, student=student, expires_at=expires_at, student_id=student_id
+    )
+
+
+@app.route("/students/<int:student_id>/setup-code/cancel", methods=["POST"])
+@login_required
+def cancel_setup_code(student_id):
+    if not can_make_setup_code(student_id):
+        abort(404)
+    with db.transaction() as con:
+        con.execute(
+            "UPDATE login_setup_codes SET status = 'cancelled' WHERE student_id = ? AND status = 'active'", (student_id,)
+        )
+    flash("Setup code cancelled.")
+    return redirect(url_for("account"))
+
+
+class SetupCodeAlreadyUsed(Exception):
+    """Raised inside the setup transaction when the code or the child's login was used a moment earlier."""
+
+
+@app.route("/signup/setup", methods=["GET", "POST"])
+def setup_login():
+    # Someone already logged in is not a child setting up a first login.
+    if g.user:
+        return redirect(landing_page(g.user))
+
+    def show(values, errors, status=200, limit_error=None):
+        return render_template("signup_setup.html", values=values, errors=errors, limit_error=limit_error), status
+
+    if request.method == "GET":
+        return show({}, {})
+
+    ip = client_ip()
+    # The sign-up limit (step 1) covers this page too: it creates a login, and wrong codes count toward it.
+    if signup_is_limited(ip):
+        return show({}, {}, 429, SIGNUP_LIMIT_ERROR)
+
+    typed_code = request.form.get("code", "")
+    values = {"code": typed_code[:20], "email": normalize_email(request.form.get("email", ""))}
+    password = request.form.get("password", "")
+    confirm = request.form.get("confirm_password", "")
+
+    # The code is checked first. Until it works, nothing is said about the email, so this page
+    # cannot be used to find out which emails have accounts.
+    code = normalize_link_code(typed_code)
+    if not code:
+        # Not even the shape of a code: a typo, so it is not counted.
+        return show(values, {"code": [LINK_CODE_FORMAT_ERROR]}, 400)
+    found = find_usable_setup_code(code)
+    if found is None:
+        with db.transaction() as con:
+            record_signup_attempt(con, "wrong_code", ip)
+        return show(values, {"code": [SETUP_CODE_WRONG_ERROR]}, 400)
+
+    # The child's own email and password, with the same rules as sign-up.
+    errors = {}
+    problem = email_problem(values["email"])
+    if problem:
+        errors["email"] = [problem]
+    elif email_is_taken(values["email"]):
+        errors["email"] = [SETUP_EMAIL_TAKEN_ERROR]
+        record_email_taken()
+    problems = password_problems(password)
+    if problems:
+        errors["password"] = problems
+    if password != confirm:
+        errors["confirm_password"] = [PASSWORD_MISMATCH_ERROR]
+    if errors:
+        return show(values, errors, 400)
+
+    # Hash first (slow on purpose), then one transaction: use up the code, give the SAME users row its email and
+    # password, and count it for the sign-up limit. "AND email IS NULL" and "AND status = 'active'" make sure
+    # nothing happens twice if two people submit at the same moment (the second updates no rows).
+    password_hash = generate_password_hash(password)
+    try:
+        with db.transaction() as con:
+            used = con.execute(
+                "UPDATE login_setup_codes SET status = 'used', used_at = ? WHERE id = ? AND status = 'active'",
+                (utc_now().strftime(UTC_FORMAT), found["id"]),
+            ).rowcount
+            given = con.execute(
+                "UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND email IS NULL",
+                (values["email"], password_hash, found["student_id"]),
+            ).rowcount
+            if used != 1 or given != 1:
+                raise SetupCodeAlreadyUsed()
+            record_signup_attempt(con, "created", ip)
+    except SetupCodeAlreadyUsed:
+        return show(values, {"code": [SETUP_CODE_WRONG_ERROR]}, 400)
+    except sqlite3.IntegrityError:
+        # The usual reason: someone took this email between the check above and this write.
+        if email_is_taken(values["email"]):
+            record_email_taken()
+            return show(values, {"email": [SETUP_EMAIL_TAKEN_ERROR]}, 400)
+        raise
+
+    # Logged in straight away, like sign-up (until the browser closes).
+    start_logged_in_session(found["student_id"], remember=False)
+    flash(f"Welcome, {found['first_name']}. This account now has its own login.")
+    return redirect(url_for("account"))
+
+
+def can_stop_managing(parent_id, student_id):
+    """True if removing this parent's link still leaves the child reachable: they have their own login,
+    or another parent with an active link. (The database refuses the rest with parent_students_keep_last_parent.)"""
+    student = db.query("SELECT email FROM users WHERE id = ?", (student_id,), one=True)
+    if student["email"] is not None:
+        return True
+    other = db.query(
+        "SELECT 1 FROM parent_students WHERE student_id = ? AND parent_id <> ? AND status = 'active'",
+        (student_id, parent_id),
+        one=True,
+    )
+    return other is not None
+
+
+@app.route("/students/<int:student_id>/stop-managing", methods=["GET", "POST"])
+@role_required("parent")
+def stop_managing(student_id):
+    # can_act_for is True only for a child this parent is actively linked to; anything else is a 404.
+    if not can_act_for(student_id):
+        abort(404)
+    student = db.query("SELECT first_name, last_name FROM users WHERE id = ?", (student_id,), one=True)
+    allowed = can_stop_managing(g.user["id"], student_id)
+
+    def show(error=None, status=200):
+        return render_template(
+            "unlink_confirm.html",
+            heading=f"Stop managing {student['first_name']} {student['last_name']}?",
+            explanation=(
+                f"This account will no longer see or manage {student['first_name']}'s tutoring. "
+                f"{student['first_name']} keeps every session and package. Linking again needs a new link code."
+            ),
+            allowed=allowed, error=error, button="Stop managing",
+            action=url_for("stop_managing", student_id=student_id),
+        ), status
+
+    if request.method == "GET":
+        return show(None if allowed else LAST_PARENT_ERROR)
+    if not allowed:
+        return show(LAST_PARENT_ERROR, 400)
+
+    try:
+        with db.transaction() as con:
+            con.execute(
+                "UPDATE parent_students SET status = 'removed' WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+                (g.user["id"], student_id),
+            )
+    except sqlite3.IntegrityError:
+        # The other parent left a moment earlier, so the database refused to leave the child unreachable.
+        allowed = False  # show() reads this, so the page no longer offers the button
+        return show(LAST_PARENT_ERROR, 400)
+
+    flash(f"Stopped managing {student['first_name']}.")
+    return redirect(url_for("account"))
+
+
+@app.route("/account/parents/<int:parent_id>/remove", methods=["GET", "POST"])
+@role_required("student")
+def remove_parent(parent_id):
+    # Only a parent actively linked to this student can be removed; any other number is a 404.
+    parent = db.query(
+        """
+        SELECT users.first_name, users.last_name FROM parent_students
+        JOIN users ON users.id = parent_students.parent_id
+        WHERE parent_students.parent_id = ? AND parent_students.student_id = ? AND parent_students.status = 'active'
+        """,
+        (parent_id, g.user["id"]),
+        one=True,
+    )
+    if parent is None:
+        abort(404)
+    name = f"{parent['first_name']} {parent['last_name']}"
+
+    if request.method == "GET":
+        return render_template(
+            "unlink_confirm.html",
+            heading=f"Remove {name}?",
+            explanation=(
+                f"{name} will no longer see or manage tutoring for this account. Every session and package stays here. "
+                "Linking again needs a new link code."
+            ),
+            allowed=True, error=None, button="Remove",
+            action=url_for("remove_parent", parent_id=parent_id),
+        )
+
+    # A student always has a login, so the database never needs to refuse this.
+    with db.transaction() as con:
+        con.execute(
+            "UPDATE parent_students SET status = 'removed' WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+            (parent_id, g.user["id"]),
+        )
+    flash(f"Removed {name}.")
+    return redirect(url_for("account"))
 
 
 # ============================================================
@@ -957,6 +1702,7 @@ PASSWORD_MISMATCH_ERROR = "The two passwords don't match."
 PARENT_CONTACT_ERROR = "Fill in the parent's first name, last name, and email, or leave all three empty."
 PARENT_EMAIL_SAME_ERROR = "The parent's email must be different from the student's email."
 GRADUATION_YEAR_ERROR = "Choose a graduation year from the list."
+SIGNUP_LIMIT_ERROR = "Too many sign-ups from this network in the last hour. Try again later."
 
 
 def boston_year():
@@ -996,6 +1742,8 @@ def read_account_fields(form):
         errors["email"] = [problem]
     elif email_is_taken(values["email"]):
         errors["email"] = [EMAIL_TAKEN_ERROR]
+        # This answer reveals that the email has an account, so it counts toward the sign-up limit.
+        record_email_taken()
 
     problems = password_problems(password)
     if problems:
@@ -1004,6 +1752,12 @@ def read_account_fields(form):
         errors["confirm_password"] = [PASSWORD_MISMATCH_ERROR]
 
     return values, password, errors
+
+
+def record_email_taken():
+    """Count one "email already exists" answer toward this computer's sign-up limit."""
+    with db.transaction() as con:
+        record_signup_attempt(con, "email_taken", client_ip())
 
 
 def create_account(role, values, password, extra_writes=None):
@@ -1023,9 +1777,13 @@ def create_account(role, values, password, extra_writes=None):
             ).lastrowid
             if extra_writes:
                 extra_writes(con, user_id)
+            # Counted toward this computer's sign-up limit, saved together with the account.
+            record_signup_attempt(con, "created", client_ip())
     except sqlite3.IntegrityError:
         # The usual reason: someone signed up with this email between the check above and this write.
         if email_is_taken(values["email"]):
+            # The form is about to say the email is taken, so this counts like any other such answer.
+            record_email_taken()
             return None
         # Any other refusal means the Python checks missed something the database caught.
         # Let it crash loudly (a 500 page with no details) so the tests and logs show the gap.
@@ -1050,6 +1808,13 @@ def signup_student():
 
     if request.method == "GET":
         return render_template("signup_student.html", values={}, errors={}, years=years)
+
+    # The sign-up limit is checked before anything typed, so a blocked computer cannot even learn
+    # whether an email has an account. 429 is the standard "Too Many Requests" status.
+    if signup_is_limited(client_ip()):
+        return render_template(
+            "signup_student.html", values={}, errors={}, years=years, limit_error=SIGNUP_LIMIT_ERROR
+        ), 429
 
     values, password, errors = read_account_fields(request.form)
 
@@ -1119,6 +1884,10 @@ def signup_parent():
 
     if request.method == "GET":
         return render_template("signup_parent.html", values={}, errors={})
+
+    # Same limit as student sign-up, checked before anything typed.
+    if signup_is_limited(client_ip()):
+        return render_template("signup_parent.html", values={}, errors={}, limit_error=SIGNUP_LIMIT_ERROR), 429
 
     values, password, errors = read_account_fields(request.form)
     if errors:
