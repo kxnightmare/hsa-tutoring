@@ -1,7 +1,7 @@
 {#
   session.html: one session's details (milestone 5). Also the confirmation page right after booking.
-  Receives: session_row (the session with tutor_name, package_name, minutes_left, who booked it, and the student)
-  and student_id. Called session_row because "session" already means the login cookie in templates.
+  Receives: session_row (the session with tutor_name, package_name, minutes_left, who booked it, and the student),
+  student_id, can_cancel (show the Cancel link), too_late (upcoming but inside the cutoff), and too_late_message. Called session_row because "session" already means the login cookie in templates.
 #}
 {% extends "layout.html" %}
 
@@ -33,5 +33,13 @@
         <dd>{{ session_row.booked_by_first }} {{ session_row.booked_by_last }}</dd>
     </dl>
 
+    {# Cancelling: a link to the confirm page while allowed, or a note once it is less than 24 hours away. #}
+    {% if can_cancel %}
+        <p><a href="{{ url_for('cancel_session', student_id=student_id, session_id=session_row.id) }}">Cancel this session</a></p>
+    {% elif too_late %}
+        <p class="muted">{{ too_late_message }}</p>
+    {% endif %}
+
     <p><a href="{{ url_for('tutor_profile', tutor_id=session_row.tutor_id) }}">Book another time with {{ session_row.tutor_name }}</a></p>
+    <p><a href="{{ url_for('student_sessions', student_id=student_id) }}">All upcoming sessions</a></p>
 {% endblock %}

@@ -576,3 +576,14 @@ body {
     font-weight: 600;
     margin-bottom: 0.25rem;
 }
+
+/* A student's upcoming sessions (milestone 5). */
+.session-list {
+    list-style: none;
+    padding: 0;
+}
+
+.session-list li {
+    padding: 0.5rem 0;
+    border-bottom: 1px solid #e5e5e5;
+}

@@ -2215,6 +2215,10 @@ def logout():
 # A session must be booked at least this many hours ahead, so the tutor can see it and prepare.
 BOOKING_NOTICE_HOURS = 12
 
+# A student or parent can cancel (and get the minutes back) until this many hours before the start.
+# After that, the Cancel button is gone and they contact HSA; an admin can still cancel (Marcus's decision).
+CANCEL_CUTOFF_HOURS = 24
+
 # The lengths a family can book, in minutes: one slot, or two back-to-back slots.
 BOOKING_LENGTHS = (60, 120)
 
@@ -2232,6 +2236,10 @@ PACKAGE_TOO_SMALL_ERROR = "That package does not have enough hours left for this
 FORMAT_ERROR_BOOKING = "Choose online or in person."
 LOCATION_MISSING_ERROR = "Enter where to meet for an in-person session."
 BOOKING_RACE_ERROR = "Someone just took that time, or the hours ran out. Nothing was booked. Pick again."
+CANCEL_TOO_LATE_ERROR = (
+    f"This session starts in less than {CANCEL_CUTOFF_HOURS} hours, so it can't be cancelled here. Contact HSA."
+)
+CANCEL_NOT_UPCOMING_ERROR = "This session is not upcoming, so there is nothing to cancel."
 
 # The tutor's public name, the same rule as the profile page: the display name, or first name and last initial.
 PUBLIC_NAME_SQL = "COALESCE(tutor_profiles.display_name, users.first_name || ' ' || substr(users.last_name, 1, 1))"
@@ -2489,4 +2497,110 @@ def session_detail(student_id, session_id):
     )
     if booked is None:
         abort(404)
-    return render_template("session.html", session_row=booked, student_id=student_id)
+    return render_template(
+        "session.html", session_row=booked, student_id=student_id,
+        can_cancel=cancel_allowed(booked), too_late=booked["status"] == "upcoming" and not cancel_allowed(booked),
+        too_late_message=CANCEL_TOO_LATE_ERROR,
+    )
+
+
+def cancel_allowed(session_row):
+    """True if the logged-in person may cancel this session right now (Marcus's decision).
+
+    Only an upcoming session that has not started can be cancelled. A student or parent must cancel at least
+    CANCEL_CUTOFF_HOURS before the start; an admin can cancel any time before it starts. (can_act_for was already
+    checked by the page, and the database checks who cancelled again.)
+    """
+    if session_row["status"] != "upcoming":
+        return False
+    now = utc_now()
+    if g.user["role"] == "admin":
+        return session_row["start_at"] > now.strftime(UTC_FORMAT)
+    return session_row["start_at"] >= (now + timedelta(hours=CANCEL_CUTOFF_HOURS)).strftime(UTC_FORMAT)
+
+
+@app.route("/students/<int:student_id>/sessions")
+@login_required
+def student_sessions(student_id):
+    # can_act_for first: the student themself, a linked parent, or an admin.
+    if not can_act_for(student_id):
+        abort(404)
+    student = db.query("SELECT id, first_name, last_name FROM users WHERE id = ?", (student_id,), one=True)
+    # Upcoming only (Marcus's decision): not cancelled, and not finished yet. Soonest first.
+    # Past and cancelled sessions come with the milestone 6 dashboard.
+    upcoming = db.query(
+        f"""
+        SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.type, sessions.location,
+               {PUBLIC_NAME_SQL} AS tutor_name
+        FROM sessions
+        JOIN users ON users.id = sessions.tutor_id
+        JOIN tutor_profiles ON tutor_profiles.user_id = sessions.tutor_id
+        WHERE sessions.student_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
+        ORDER BY sessions.start_at, sessions.id
+        """,
+        (student_id, utc_now().strftime(UTC_FORMAT)),
+    )
+    return render_template("sessions.html", student=student, upcoming=upcoming)
+
+
+@app.route("/students/<int:student_id>/sessions/<int:session_id>/cancel", methods=["GET", "POST"])
+@login_required
+def cancel_session(student_id, session_id):
+    if not can_act_for(student_id) or session_id > SQLITE_MAX_INTEGER:
+        abort(404)
+    # The session must belong to the student in the address.
+    booked = db.query(
+        f"""
+        SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.status, {PUBLIC_NAME_SQL} AS tutor_name
+        FROM sessions
+        JOIN users ON users.id = sessions.tutor_id
+        JOIN tutor_profiles ON tutor_profiles.user_id = sessions.tutor_id
+        WHERE sessions.id = ? AND sessions.student_id = ?
+        """,
+        (session_id, student_id),
+        one=True,
+    )
+    if booked is None:
+        abort(404)
+
+    allowed = cancel_allowed(booked)
+    error = None
+    if not allowed:
+        error = CANCEL_NOT_UPCOMING_ERROR if booked["status"] != "upcoming" else CANCEL_TOO_LATE_ERROR
+
+    def show(message, status=200):
+        return render_template(
+            "unlink_confirm.html",
+            heading=f"Cancel the session with {booked['tutor_name']}?",
+            explanation=(
+                f"{boston_time(booked['start_at'])} (Boston time), {minutes_label(booked['minutes'])}. "
+                f"The {minutes_label(booked['minutes'])} go back to the package, and the time opens up for others."
+            ),
+            allowed=allowed, error=message, button="Cancel session",
+            action=url_for("cancel_session", student_id=student_id, session_id=session_id),
+        ), status
+
+    if request.method == "GET":
+        return show(error)
+    if not allowed:
+        # Checked again on submit: the confirm page may have been open past the 24-hour line.
+        return show(error, 400)
+
+    # A family member is labeled 'student' (the family side); an admin is labeled 'admin'.
+    # cancelled_by_user says exactly which account it was. "AND status = 'upcoming'" means a double click
+    # (or two people at once) cancels only once: the second update changes no rows.
+    label = "admin" if g.user["role"] == "admin" else "student"
+    with db.transaction() as con:
+        changed = con.execute(
+            """
+            UPDATE sessions SET status = 'cancelled', cancelled_by = ?, cancelled_by_user = ?, cancelled_at = ?
+            WHERE id = ? AND student_id = ? AND status = 'upcoming'
+            """,
+            (label, g.user["id"], utc_now().strftime(UTC_FORMAT), session_id, student_id),
+        ).rowcount
+    if changed != 1:
+        allowed = False
+        return show(CANCEL_NOT_UPCOMING_ERROR, 400)
+
+    flash("Cancelled. The minutes went back to the package.")
+    return redirect(url_for("student_sessions", student_id=student_id))
