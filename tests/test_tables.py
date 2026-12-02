@@ -17,10 +17,12 @@ from pathlib import Path
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema.sql"
 FAKE_HASH = "scrypt:32768:8:1$fakesalt$fakehash"
 
-# Two fixed future times one hour apart, used by most session tests.
-T1 = "2030-01-07T21:00:00Z"
-T2 = "2030-01-07T22:00:00Z"
-T3 = "2030-01-07T23:00:00Z"
+# Fixed times one hour apart, used by most session tests. They are in the PAST on purpose: since milestone 5,
+# a new upcoming session in the future must sit inside the tutor's open slots (sessions_must_use_open_slots),
+# which would stop these tests before they reach the rule each one is about. That slot rule has its own tests.
+T1 = "2025-01-07T21:00:00Z"
+T2 = "2025-01-07T22:00:00Z"
+T3 = "2025-01-07T23:00:00Z"
 
 
 class TablesTestCase(unittest.TestCase):
@@ -57,13 +59,15 @@ class TablesTestCase(unittest.TestCase):
         """Return the first column of the first row, for quick checks."""
         return self.db.execute(sql, params).fetchone()[0]
 
-    def book(self, start=T1, minutes=60, student=2, purchase=1, tutor=1, kind="online", location=None, status="upcoming"):
-        """Book a session. end_at is worked out from start + minutes, the same way the schema checks it."""
+    def book(self, start=T1, minutes=60, student=2, purchase=1, tutor=1, kind="online", location=None, status="upcoming",
+             booked_by=None):
+        """Book a session. end_at is worked out from start + minutes, the same way the schema checks it.
+        booked_by defaults to the student booking for themself."""
         end = self.value("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?, ?)", (start, f"+{minutes} minutes"))
         cursor = self.db.execute(
-            """INSERT INTO sessions (tutor_id, student_id, purchase_id, start_at, minutes, end_at, type, location, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (tutor, student, purchase, start, minutes, end, kind, location, status),
+            """INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type, location, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (tutor, student, purchase, student if booked_by is None else booked_by, start, minutes, end, kind, location, status),
         )
         return cursor.lastrowid
 
@@ -263,28 +267,29 @@ class TestSessions(TablesTestCase):
 
     def test_cancelled_session_frees_the_time_and_minutes(self):
         first = self.book()
-        self.db.execute("UPDATE sessions SET status = 'cancelled', cancelled_by = 'student', cancelled_at = ? WHERE id = ?", (T1, first))
+        self.db.execute("UPDATE sessions SET status = 'cancelled', cancelled_by = 'student', cancelled_by_user = 2, cancelled_at = ? WHERE id = ?", (T1, first))
         self.assertEqual(self.minutes_used(), 0)
         self.book()  # same time again now works
         self.assertEqual(self.minutes_used(), 60)
 
     def test_uncancel_takes_minutes_and_checks_overlap(self):
         first = self.book()
-        self.db.execute("UPDATE sessions SET status = 'cancelled', cancelled_by = 'tutor', cancelled_at = ? WHERE id = ?", (T1, first))
+        self.db.execute("UPDATE sessions SET status = 'cancelled', cancelled_by = 'tutor', cancelled_by_user = 1, cancelled_at = ? WHERE id = ?", (T1, first))
         self.book()  # the same time gets booked again while the first one is cancelled
         # Bringing the first one back would double book.
-        self.assertRejected("UPDATE sessions SET status = 'upcoming', cancelled_by = NULL, cancelled_at = NULL WHERE id = ?", (first,))
+        self.assertRejected("UPDATE sessions SET status = 'upcoming', cancelled_by = NULL, cancelled_by_user = NULL, cancelled_at = NULL WHERE id = ?", (first,))
 
     def test_cancel_needs_who_and_when(self):
         sid = self.book()
         self.assertRejected("UPDATE sessions SET status = 'cancelled' WHERE id = ?", (sid,))
         self.assertRejected("UPDATE sessions SET cancelled_by = 'student' WHERE id = ?", (sid,))
-        self.assertRejected("UPDATE sessions SET status = 'cancelled', cancelled_by = 'parent', cancelled_at = ? WHERE id = ?", (T1, sid))
+        # A real account is named, so only the made-up label 'parent' is what gets refused.
+        self.assertRejected("UPDATE sessions SET status = 'cancelled', cancelled_by = 'parent', cancelled_by_user = 2, cancelled_at = ? WHERE id = ?", (T1, sid))
 
     def test_end_at_must_match_minutes(self):
         self.assertRejected(
-            """INSERT INTO sessions (tutor_id, student_id, purchase_id, start_at, minutes, end_at, type)
-               VALUES (1, 2, 1, ?, 60, ?, 'online')""", (T1, T3),
+            """INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type)
+               VALUES (1, 2, 1, 2, ?, 60, ?, 'online')""", (T1, T3),
         )
 
     def test_minutes_limits(self):
@@ -355,13 +360,13 @@ class TestSessions(TablesTestCase):
         self.db.execute(add, (T2, T3))
         sid = self.book(minutes=120)  # covers both slots
         self.assertEqual(self.value("SELECT count(*) FROM availability_slots WHERE status = 'booked'"), 2)
-        self.db.execute("UPDATE sessions SET status = 'cancelled', cancelled_by = 'admin', cancelled_at = ? WHERE id = ?", (T1, sid))
+        self.db.execute("UPDATE sessions SET status = 'cancelled', cancelled_by = 'tutor', cancelled_by_user = 1, cancelled_at = ? WHERE id = ?", (T1, sid))
         self.assertEqual(self.value("SELECT count(*) FROM availability_slots WHERE status = 'open'"), 2)
 
     def test_removed_slot_stays_removed_after_cancel(self):
         self.db.execute("INSERT INTO availability_slots (tutor_id, start_at, end_at, status) VALUES (1, ?, ?, 'removed')", (T1, T2))
         sid = self.book()
-        self.db.execute("UPDATE sessions SET status = 'cancelled', cancelled_by = 'admin', cancelled_at = ? WHERE id = ?", (T1, sid))
+        self.db.execute("UPDATE sessions SET status = 'cancelled', cancelled_by = 'tutor', cancelled_by_user = 1, cancelled_at = ? WHERE id = ?", (T1, sid))
         self.assertEqual(self.value("SELECT status FROM availability_slots"), "removed")
 
     def test_never_deleted(self):

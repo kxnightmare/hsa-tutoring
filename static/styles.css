@@ -558,3 +558,32 @@ body {
     font-size: 1.25rem;
     font-weight: 600;
 }
+
+/* Open times on a tutor's profile that can be booked (milestone 5). */
+.slot-link {
+    color: inherit;
+    font-weight: 600;
+}
+
+/* Groups of radio buttons on the booking form. */
+.auth-form fieldset {
+    border: none;
+    margin: 0.75rem 0 0;
+    padding: 0;
+}
+
+.auth-form legend {
+    font-weight: 600;
+    margin-bottom: 0.25rem;
+}
+
+/* A student's upcoming sessions (milestone 5). */
+.session-list {
+    list-style: none;
+    padding: 0;
+}
+
+.session-list li {
+    padding: 0.5rem 0;
+    border-bottom: 1px solid #e5e5e5;
+}

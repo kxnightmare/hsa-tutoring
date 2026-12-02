@@ -75,17 +75,23 @@
         {#
           Open times: open_days is a list of (day, times) pairs from group_slots_by_day in app.py,
           already in Boston time and in order. Only open slots are sent, never booked ones.
-          Booking buttons come in milestone 5; for now this only shows when the tutor is free.
+          Each time has a label, its slot_id, and bookable (far enough ahead to book, milestone 5).
+          A bookable time links to /book/slot/<id>. Logged-out visitors are sent to log in first, then back here.
         #}
         <section>
             <h2>Open times</h2>
-            <p class="slot-note">Next {{ availability_days }} days, Boston time (ET).</p>
+            <p class="slot-note">Next {{ availability_days }} days, Boston time (ET). Pick a time to book it
+               (at least {{ notice_hours }} hours ahead).</p>
             {% for day, times in open_days %}
                 <div class="slot-day">
                     <h3>{{ day }}</h3>
                     <ul class="slot-list">
                         {% for time in times %}
-                            <li class="slot">{{ time }}</li>
+                            {% if time.bookable %}
+                                <li class="slot"><a class="slot-link" href="{{ url_for('choose_student', slot_id=time.slot_id) }}">{{ time.label }}</a></li>
+                            {% else %}
+                                <li class="slot">{{ time.label }}</li>
+                            {% endif %}
                         {% endfor %}
                     </ul>
                 </div>

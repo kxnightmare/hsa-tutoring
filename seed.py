@@ -237,15 +237,17 @@ def main():
 
     # --- Sessions ---
     def book(tutor, student, package_name, day, hour, minutes=60, kind="online", status="upcoming", location=None):
-        """Book a session. The database itself checks hours, double booking, and tutor assignment,
-        and marks the tutor's matching availability slots as booked."""
+        """Book a session. The database itself checks hours, double booking, tutor assignment, who booked it,
+        and (for future sessions) that the time is open on the tutor's calendar, then marks those slots as booked.
+        In the sample data every student books their own sessions (booked_by is the student)."""
         start = boston_to_utc(day, hour)
         end = (datetime.strptime(start, UTC_FORMAT) + timedelta(minutes=minutes)).strftime(UTC_FORMAT)
         link = f"https://zoom.example/j/{100000 + hour * 100 + day.day}" if kind == "online" else None
         return db.execute(
-            """INSERT INTO sessions (tutor_id, student_id, purchase_id, start_at, minutes, end_at, type, location, meeting_link, status)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (tutors[tutor], students[student], purchases[(student, package_name)], start, minutes, end, kind, location, link, status),
+            """INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type, location, meeting_link, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (tutors[tutor], students[student], purchases[(student, package_name)], students[student], start, minutes, end,
+             kind, location, link, status),
         )
 
     # Past sessions (already happened).
@@ -261,14 +263,15 @@ def main():
     book("Priya", "Liam", "Science Tutoring (5 hours)", today + timedelta(days=2), 16, kind="in_person",
          location="Science Center, Room 101")
     book("Mateo", "Maya", "Language Tutoring (5 hours)", today + timedelta(days=2), 18)
-    book("Riley", "Ethan", "SAT Private Tutoring (10 hours)", today + timedelta(days=3), 19, minutes=120)
+    # 6 to 8 PM: a 2-hour session uses two back-to-back open slots (tutors are open 4 to 8 PM in this data).
+    book("Riley", "Ethan", "SAT Private Tutoring (10 hours)", today + timedelta(days=3), 18, minutes=120)
     cancelled = book("Sam", "Ava", "Math Tutoring (5 hours)", today + timedelta(days=4), 17)
 
     # One session the student cancelled: the minutes go back to the purchase and the slot reopens, automatically.
     cancel_time = datetime.now(timezone.utc).strftime(UTC_FORMAT)
     db.execute(
-        "UPDATE sessions SET status = 'cancelled', cancelled_by = 'student', cancelled_at = ? WHERE id = ?",
-        (cancel_time, cancelled),
+        "UPDATE sessions SET status = 'cancelled', cancelled_by = 'student', cancelled_by_user = ?, cancelled_at = ? WHERE id = ?",
+        (students["Ava"], cancel_time, cancelled),
     )
 
     # --- Reviews on completed sessions, in both directions ---

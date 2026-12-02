@@ -512,12 +512,13 @@ class TestOpenTimes(ProfileTestCase):
         )
 
     def open_times(self, tutor_id):
-        """Return the section as a list of (day, [times]) pairs, in page order."""
+        """Return the section as a list of (day, [times]) pairs, in page order.
+        Since milestone 5 a bookable time is a link inside its <li>, so only the visible text is kept."""
         html = self.profile(tutor_id)
         start = html.index("<h2>Open times</h2>")
         section = html[start:html.index("</section>", start)]
         return [
-            (day, re.findall(r'<li class="slot">(.*?)</li>', body))
+            (day, [re.sub(r"<[^>]+>", "", time) for time in re.findall(r'<li class="slot">(.*?)</li>', body)])
             for day, body in re.findall(r"<h3>(.*?)</h3>(.*?)</ul>", section, re.S)
         ]
 

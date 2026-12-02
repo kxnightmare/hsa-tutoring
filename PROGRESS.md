@@ -400,3 +400,58 @@ Before milestone 5, Marcus and I closed every milestone 4 gap that did not need 
 **Next**
 - Marcus and I read this pull request line by line before merging, since it touches logins and passwords.
 - Marcus: milestone 5 (booking), with `can_act_for` before every booking action and `booked_by` on sessions.
+
+---
+
+## 2026-12-02 (Marcus, milestone 5 done)
+
+Booking. Branch `milestone-5`, three steps, one commit each. Tests went from 835 to 940, all passing.
+
+**What I did**
+1. Database rules for booking: `booked_by` (who booked), `cancelled_by_user` (who cancelled), and a rule that a new future session must sit inside the tutor's open slots.
+2. Booking pages: open times on a tutor's profile link to booking, parents pick which child, then a form for length, package, and online or in person, ending on a confirmation page.
+3. Each student's upcoming sessions, and cancelling.
+
+**Decisions**
+- Sessions are 1 or 2 hours. 2 hours is only offered when the tutor's next hour is open too.
+- Book at least 12 hours ahead. Sooner times still show on the profile, without a link.
+- Families cancel up to 24 hours before, and the minutes go back. After that they contact HSA. Admins can cancel any time before the start. Nobody cancels a session that has started.
+- The family picks the package, oldest selected first, from the packages that cover this tutor and have hours left.
+- In-person sessions need a location the family types (up to 200 characters, a public place).
+- Every booking records which account booked it, and every cancellation which account cancelled.
+- Admins use the same booking and cancel pages (a student picker comes with the admin pages in milestone 8).
+- Logged-out visitors who click a time log in and come straight back to it.
+- A parent with one child skips "Who is this session for?".
+- After booking, a confirmation page. After cancelling, back to the upcoming list.
+- No package that fits: the page explains and shows no form. A store link waits for the Shopify work.
+- The sessions page lists upcoming sessions only, linked from Account. Past and cancelled sessions wait for the milestone 6 dashboard.
+
+**Concepts I learned**
+- Hours touched: dividing seconds since 1970 by 3600 gives the hour number, so a session's hours can be counted and matched against one-hour slots in SQL.
+- Checking twice: the page checks the 12-hour notice and the 24-hour cancel line when the form opens AND when it is submitted, because time passes in between.
+- `rowcount` after an UPDATE stops a double click from cancelling twice and refunding minutes twice.
+- A test helper can be kept but taught a new shape (the profile times became links, so the helper reads the visible text).
+
+**Bugs found along the way**
+- The new open-slot rule caught a real bug in my own sample data: a 2-hour session from 7 to 9 PM, when tutors were only open until 8 PM. Moved to 6 to 8 PM.
+- `booked_by` was not covered by "a booked session cannot be changed", so who booked could have been rewritten. Added to that rule.
+- Sabotage checks found tests that could not fail: a parent of a different child booking or cancelling, a held slot with no session, the 12-hour notice checked against the setting instead of my number, and the 2-hour option looking at another tutor's next hour. All fixed.
+
+**Shared files changed (for the pull request)**
+- `schema.sql`: `sessions.booked_by` (required, never changes), `sessions.cancelled_by_user`, and three rules (who can book, open slots only for future upcoming sessions, who can cancel with a matching label).
+- `seed.py`: sessions name who booked and who cancelled; one sample session moved inside the tutors' open hours.
+- `static/styles.css`: additions only. `templates/layout.html`: not changed.
+- `tests/test_tables.py`: the fixed test times moved from 2030 to 2025, so the old session tests keep testing their own rules instead of the new slot rule (which has its own tests). Bookings name `booked_by`, cancels name the account, and the two admin cancels became tutor cancels (that test world has no admin).
+- `tests/test_directory.py`: its two session inserts name `booked_by`. `tests/test_profile.py`: the open-times helper reads the visible text now that times are links.
+
+**Known gaps (later)**
+- Bringing a cancelled session back (only possible straight in the database for now) does not check the tutor's slots again.
+- 15-minute "Free Consultation" sessions are not bookable on the site yet (the database allows them inside one slot, for admins later).
+- Online sessions show "the tutor adds the link" until tutors can add meeting links (milestone 7).
+- No emails or reminders for bookings and cancellations (waits for email sending).
+- Admins need a student picker to book from the tutor's page (milestone 8).
+
+**Next**
+- Budom and I read this pull request line by line before merging, since it touches money (package hours).
+- Milestone 6 (Marcus): the student dashboard, with past and cancelled sessions and hours left per package.
+- Milestone 7 (Budom): the tutor view, including meeting links.

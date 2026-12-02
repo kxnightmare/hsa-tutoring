@@ -1,0 +1,45 @@
+{#
+  session.html: one session's details (milestone 5). Also the confirmation page right after booking.
+  Receives: session_row (the session with tutor_name, package_name, minutes_left, who booked it, and the student),
+  student_id, can_cancel (show the Cancel link), too_late (upcoming but inside the cutoff), and too_late_message. Called session_row because "session" already means the login cookie in templates.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Session | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Session with {{ session_row.tutor_name }}</h1>
+
+    <dl class="account-details">
+        <dt>Student</dt>
+        <dd>{{ session_row.student_first }} {{ session_row.student_last }}</dd>
+        <dt>Starts</dt>
+        <dd>{{ session_row.start_at | boston_time }} (Boston time)</dd>
+        <dt>Length</dt>
+        <dd>{{ session_row.minutes | minutes_label }}</dd>
+        <dt>Where</dt>
+        <dd>
+            {% if session_row.type == 'online' %}
+                Online{% if session_row.meeting_link %}: <a href="{{ session_row.meeting_link }}" rel="noopener noreferrer">join link</a>{% else %} (the tutor adds the link){% endif %}
+            {% else %}
+                In person: {{ session_row.location }}
+            {% endif %}
+        </dd>
+        <dt>Package</dt>
+        <dd>{{ session_row.package_name }} ({{ session_row.minutes_left | minutes_label }} left)</dd>
+        <dt>Status</dt>
+        <dd>{{ session_row.status | capitalize }}</dd>
+        <dt>Booked by</dt>
+        <dd>{{ session_row.booked_by_first }} {{ session_row.booked_by_last }}</dd>
+    </dl>
+
+    {# Cancelling: a link to the confirm page while allowed, or a note once it is less than 24 hours away. #}
+    {% if can_cancel %}
+        <p><a href="{{ url_for('cancel_session', student_id=student_id, session_id=session_row.id) }}">Cancel this session</a></p>
+    {% elif too_late %}
+        <p class="muted">{{ too_late_message }}</p>
+    {% endif %}
+
+    <p><a href="{{ url_for('tutor_profile', tutor_id=session_row.tutor_id) }}">Book another time with {{ session_row.tutor_name }}</a></p>
+    <p><a href="{{ url_for('student_sessions', student_id=student_id) }}">All upcoming sessions</a></p>
+{% endblock %}

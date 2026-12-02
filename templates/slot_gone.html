@@ -1,0 +1,14 @@
+{#
+  slot_gone.html: shown when a time cannot be booked (milestone 5): it was taken, removed, is too soon,
+  is too far ahead, or never existed. The same page for every case, so guessing slot numbers reveals nothing.
+  Receives: message.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Time not available | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Time not available</h1>
+    <p>{{ message }}</p>
+    <p><a href="{{ url_for('tutors') }}">Find a tutor</a></p>
+{% endblock %}

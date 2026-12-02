@@ -787,6 +787,10 @@ CREATE TABLE sessions (
     student_id INTEGER NOT NULL REFERENCES users(id),
     purchase_id INTEGER NOT NULL REFERENCES purchases(id),
 
+    -- booked_by: which account booked it (milestone 5): the student, a parent linked to them, or an admin.
+    -- Kept even if that parent's link ends later, so every booking can be traced. Checked by a trigger below.
+    booked_by INTEGER NOT NULL REFERENCES users(id),
+
     -- When it starts (UTC) and how long it lasts, in minutes (15 minutes to 4 hours).
     start_at TEXT NOT NULL CHECK (start_at IS strftime('%Y-%m-%dT%H:%M:%SZ', start_at)),
     minutes INTEGER NOT NULL CHECK (typeof(minutes) = 'integer' AND minutes BETWEEN 15 AND 240),
@@ -818,6 +822,9 @@ CREATE TABLE sessions (
     -- This gives the "student-cancelled vs tutor-cancelled" counts on the admin wishlist.
     cancelled_by TEXT CHECK (cancelled_by IN ('student', 'tutor', 'admin')),
     cancelled_at TEXT CHECK (cancelled_at IS NULL OR cancelled_at IS strftime('%Y-%m-%dT%H:%M:%SZ', cancelled_at)),
+    -- cancelled_by_user: which account cancelled (milestone 5), next to the student/tutor/admin label above.
+    -- A parent's cancellation is labeled 'student' (the family side) and this column says which parent.
+    cancelled_by_user INTEGER REFERENCES users(id),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
         created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
     ),
@@ -829,7 +836,9 @@ CREATE TABLE sessions (
     -- An in-person session must have a location.
     CHECK (type = 'online' OR location IS NOT NULL),
     -- A cancelled session must say who cancelled and when; any other session must leave both empty.
-    CHECK ((status = 'cancelled') = (cancelled_by IS NOT NULL) AND (cancelled_by IS NULL) = (cancelled_at IS NULL))
+    CHECK ((status = 'cancelled') = (cancelled_by IS NOT NULL) AND (cancelled_by IS NULL) = (cancelled_at IS NULL)),
+    -- ...and the account that cancelled is named exactly when the session is cancelled.
+    CHECK ((status = 'cancelled') = (cancelled_by_user IS NOT NULL))
 );
 
 -- Checks that run before a session is booked. Each one cancels the booking with a clear message.
@@ -860,6 +869,64 @@ BEGIN
         SELECT 1 FROM package_tutors pt JOIN purchases p ON p.package_id = pt.package_id
         WHERE p.id = NEW.purchase_id AND pt.tutor_id = NEW.tutor_id AND pt.status = 'active'
     );
+END;
+
+-- Who may book (milestone 5): the student themself, a parent with an ACTIVE link to the student, or an admin.
+-- The same people can_act_for allows in app.py, checked again here so no page can get it wrong.
+CREATE TRIGGER sessions_who_can_book
+BEFORE INSERT ON sessions
+FOR EACH ROW WHEN NOT (
+    NEW.booked_by = NEW.student_id
+    OR (SELECT role FROM users WHERE id = NEW.booked_by) IS 'admin'
+    OR EXISTS (
+        SELECT 1 FROM parent_students
+        WHERE parent_id = NEW.booked_by AND student_id = NEW.student_id AND status = 'active'
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Only the student, a linked parent, or an admin can book this session.');
+END;
+
+-- A new upcoming session in the future must sit inside the tutor's OPEN slots (milestone 5):
+-- every hour it touches needs an open slot, so a session can never be booked at a time the tutor
+-- did not offer, or on top of a slot that is already booked or removed.
+-- How it counts: strftime('%s') is seconds since 1970. Dividing by 3600 (whole numbers) gives the hour number,
+-- so "hours touched" runs from the hour the session starts in up to the hour it ends in (rounded up).
+-- Each slot is exactly one hour on the hour, and a tutor has at most one live slot per hour, so the session is
+-- covered exactly when the number of open slots it overlaps equals the number of hours it touches.
+-- Past sessions (history, and the TutorOcean import later) have no slots, so the rule only covers future ones.
+CREATE TRIGGER sessions_must_use_open_slots
+BEFORE INSERT ON sessions
+FOR EACH ROW WHEN NEW.status = 'upcoming' AND NEW.start_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    AND (
+        SELECT count(*) FROM availability_slots
+        WHERE tutor_id = NEW.tutor_id AND status = 'open' AND start_at < NEW.end_at AND end_at > NEW.start_at
+    ) <> (
+        (CAST(strftime('%s', NEW.end_at) AS INTEGER) + 3599) / 3600 - CAST(strftime('%s', NEW.start_at) AS INTEGER) / 3600
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'This time is not open on the tutor''s calendar.');
+END;
+
+-- Who may cancel (milestone 5), and the label must match the account:
+--   the student, or a parent with an active link   -> cancelled_by 'student' (the family side)
+--   the session's own tutor                        -> cancelled_by 'tutor'
+--   an admin                                       -> cancelled_by 'admin'
+CREATE TRIGGER sessions_who_can_cancel
+BEFORE UPDATE OF status ON sessions
+FOR EACH ROW WHEN NEW.status = 'cancelled' AND OLD.status <> 'cancelled' AND NOT (
+    (NEW.cancelled_by = 'student' AND (
+        NEW.cancelled_by_user = NEW.student_id
+        OR EXISTS (
+            SELECT 1 FROM parent_students
+            WHERE parent_id = NEW.cancelled_by_user AND student_id = NEW.student_id AND status = 'active'
+        )
+    ))
+    OR (NEW.cancelled_by = 'tutor' AND NEW.cancelled_by_user = NEW.tutor_id)
+    OR (NEW.cancelled_by = 'admin' AND (SELECT role FROM users WHERE id = NEW.cancelled_by_user) IS 'admin')
+)
+BEGIN
+    SELECT RAISE(ABORT, 'This account cannot cancel this session, or the cancelled_by label does not match it.');
 END;
 
 -- No double booking: a live (not cancelled) session cannot overlap another live session
@@ -932,12 +999,13 @@ BEGIN
     WHERE tutor_id = NEW.tutor_id AND status = 'open' AND start_at < NEW.end_at AND end_at > NEW.start_at;
 END;
 
--- Who, when, how long, and which purchase are fixed once booked.
+-- Who, when, how long, which purchase, and who booked it are fixed once booked.
 -- To reschedule, cancel the session and book a new one, so the minutes math always stays correct.
+-- (booked_by joined this list in milestone 5, so the record of who booked can never be rewritten.)
 CREATE TRIGGER sessions_booking_is_fixed
-BEFORE UPDATE OF tutor_id, student_id, purchase_id, start_at, minutes, end_at ON sessions
+BEFORE UPDATE OF tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at ON sessions
 FOR EACH ROW WHEN NEW.tutor_id IS NOT OLD.tutor_id OR NEW.student_id IS NOT OLD.student_id
-    OR NEW.purchase_id IS NOT OLD.purchase_id OR NEW.start_at IS NOT OLD.start_at
+    OR NEW.purchase_id IS NOT OLD.purchase_id OR NEW.booked_by IS NOT OLD.booked_by OR NEW.start_at IS NOT OLD.start_at
     OR NEW.minutes IS NOT OLD.minutes OR NEW.end_at IS NOT OLD.end_at
 BEGIN
     SELECT RAISE(ABORT, 'A booked session cannot be changed. Cancel it and book a new one instead.');

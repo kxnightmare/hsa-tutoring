@@ -1,0 +1,34 @@
+{#
+  sessions.html: one student's upcoming sessions, soonest first (milestone 5).
+  Past and cancelled sessions come with the milestone 6 dashboard.
+  Receives: student (id, first_name, last_name) and upcoming (each with tutor_name, start_at, minutes, type, location).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Sessions | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Upcoming sessions for {{ student.first_name }} {{ student.last_name }}</h1>
+
+    {% if upcoming %}
+        <ul class="session-list">
+            {% for item in upcoming %}
+                <li>
+                    {# Each session's page has the details and, when allowed, the Cancel button. #}
+                    <a href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
+                        {{ item.start_at | boston_time }}
+                    </a>
+                    with {{ item.tutor_name }}
+                    <span class="muted">
+                        · {{ item.minutes | minutes_label }}
+                        · {% if item.type == 'online' %}Online{% else %}In person: {{ item.location }}{% endif %}
+                    </span>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>No upcoming sessions.</p>
+    {% endif %}
+
+    <p><a href="{{ url_for('tutors') }}">Find a tutor</a> · <a href="{{ url_for('account') }}">Back to Account</a></p>
+{% endblock %}

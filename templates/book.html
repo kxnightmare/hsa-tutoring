@@ -1,0 +1,88 @@
+{#
+  book.html: the booking form for one student and one open time (milestone 5).
+  Receives: student (first_name, last_name), slot (tutor_name, start_at, tutor_id), lengths (minutes offered),
+  purchases (packages that can pay, oldest first, with minutes_left), formats ('online' and/or 'in_person'),
+  values (the current choices), errors (messages per field, plus 'form' for a problem with the whole booking),
+  and no_package (the message when no package can pay).
+#}
+{% extends "layout.html" %}
+{% from "form_macros.html" import field_errors, described_by %}
+
+{% block title %}Book a session | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Book a session</h1>
+
+    <dl class="account-details">
+        <dt>For</dt>
+        <dd>{{ student.first_name }} {{ student.last_name }}</dd>
+        <dt>Tutor</dt>
+        <dd><a href="{{ url_for('tutor_profile', tutor_id=slot.tutor_id) }}">{{ slot.tutor_name }}</a></dd>
+        <dt>Starts</dt>
+        <dd>{{ slot.start_at | boston_time }} (Boston time)</dd>
+    </dl>
+
+    {% if errors.get('form') %}
+        <p class="form-error" role="alert">{{ errors['form'][0] }}</p>
+    {% elif errors %}
+        <p class="form-error" role="alert">Some choices need fixing. Details are below each one.</p>
+    {% endif %}
+
+    {% if not purchases %}
+        {# No package can pay for this tutor, so there is nothing to choose. #}
+        <p class="reminder">{{ no_package }}</p>
+    {% elif not formats %}
+        <p class="reminder">This tutor is not taking sessions right now.</p>
+    {% else %}
+        <form class="auth-form" method="post" action="{{ url_for('book_session', student_id=request.view_args['student_id'], slot_id=slot.id) }}" novalidate>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            {# fieldset groups the radio buttons, and legend is the question read out for all of them. #}
+            <fieldset{{ described_by(errors, 'minutes') }}>
+                <legend>Length</legend>
+                {% for length in lengths %}
+                    <label class="checkbox">
+                        <input type="radio" name="minutes" value="{{ length }}"{% if values.minutes == length | string %} checked{% endif %}>
+                        {{ length | minutes_label }}
+                    </label>
+                {% endfor %}
+                {% if lengths | length == 1 %}
+                    <p class="form-hint">2 hours is offered when the tutor's next hour is open too.</p>
+                {% endif %}
+            </fieldset>
+            {{ field_errors(errors, 'minutes') }}
+
+            <label for="purchase_id">Package</label>
+            <select id="purchase_id" name="purchase_id"{{ described_by(errors, 'purchase_id') }}>
+                {% for purchase in purchases %}
+                    <option value="{{ purchase.id }}"{% if values.purchase_id == purchase.id | string %} selected{% endif %}>
+                        {{ purchase.package_name }} ({{ purchase.minutes_left | minutes_label }} left)
+                    </option>
+                {% endfor %}
+            </select>
+            {{ field_errors(errors, 'purchase_id') }}
+
+            <fieldset{{ described_by(errors, 'type') }}>
+                <legend>Online or in person</legend>
+                {% for code in formats %}
+                    <label class="checkbox">
+                        <input type="radio" name="type" value="{{ code }}"{% if values.type == code %} checked{% endif %}>
+                        {% if code == 'online' %}Online{% else %}In person{% endif %}
+                    </label>
+                {% endfor %}
+            </fieldset>
+            {{ field_errors(errors, 'type') }}
+
+            {% if 'in_person' in formats %}
+                <label for="location">Where to meet (in person only)</label>
+                <p class="form-hint" id="location-hint">A public place, like a library.</p>
+                <input id="location" name="location" type="text" value="{{ values.location }}" maxlength="200"
+                       aria-describedby="location-hint{% if errors.get('location') %} location-errors{% endif %}"
+                       {%- if errors.get('location') %} aria-invalid="true"{% endif %}>
+                {{ field_errors(errors, 'location') }}
+            {% endif %}
+
+            <button type="submit">Book</button>
+        </form>
+    {% endif %}
+{% endblock %}
