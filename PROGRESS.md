@@ -335,3 +335,68 @@ Milestone 4 was mine (Budom). I drove and made the design calls, and Marcus was 
 **Next**
 - Marcus and I read the pull request line by line before merging, since it touches passwords.
 - Marcus: milestone 5 (booking), using `can_act_for` before every booking action.
+
+---
+
+## 2026-12-01 (Budom and Marcus, milestone 4 follow-up: closing the gaps)
+
+Before milestone 5, Marcus and I closed every milestone 4 gap that did not need email sending. Branch `milestone-4-gaps`, four steps, one commit each. Tests went from 604 to 835, all passing.
+
+**What I did**
+1. Login limits (gaps 6, 7, 9). Failed logins now count per computer (IP address), sign-ups have a limit, and old records are deleted after 30 days.
+2. Change password and "Log out everywhere else" (gap 8). A `session_version` counter on each account ends every other login.
+3. Link codes (gaps 1 and 11, and duplicate students). A parent links to a student who already has an account with a one-time code, instead of "Add a child" making a second copy.
+4. A child's own login, and removing links (gaps 10 and 12). A parent makes a setup code, the child sets up their own login on the same account, and parents and students can end a link.
+
+**Decisions (mine)**
+- Login lockout counts per email AND computer: 5 failures for one email from one computer in 15 minutes. Two wider limits stay: 50 per email from anywhere, 100 per computer across all emails. (This replaces my milestone 4 rule of 5 per email from anywhere, which let anyone lock someone out.)
+- Sign-up limit: 10 per computer per hour, counting created logins, "email already exists" answers, and wrong setup codes.
+- Failed logins, sign-up attempts, and wrong link codes are deleted after 30 days, automatically, whenever a new one is recorded.
+- Change password is its own page. Wrong current passwords count toward the login limits. The browser that changed it stays logged in; every other one is logged out.
+- A "Log out everywhere else" button on Account.
+- Link codes last 24 hours, look like K7QM-4XRP (8 characters, no 0/O/1/I/L), and work once.
+- Only a student with their own login can make a code for their account. For a child with no login, the parent who manages them makes it.
+- A confirm step shows who a code links before anything is saved.
+- A child with no login gets their own login through a setup code, so the parent never knows the child's password. The parent stays linked afterwards.
+- A parent can stop managing a child if the child still has their own login or another parent.
+- A student can remove a parent.
+
+**Concepts I learned**
+- IP addresses and proxies: behind a proxy, every visitor looks like the proxy. The real address arrives in a header anyone can fake, so it is only trusted for the number of proxies set in `TRUSTED_PROXY_COUNT`.
+- IPv6: one connection usually owns a whole /64 block of addresses, so the limits count the block, not single addresses.
+- A signed cookie cannot be taken back. A counter on the account (`session_version`) that every page compares with the cookie is how old logins are ended.
+- Hashing one-time codes with SHA-256: fast hashing is fine for random codes, unlike passwords people choose.
+- Partial unique indexes: "only one ACTIVE code per student" as a database rule.
+- Defense in depth: Python checks give friendly messages, and the same rules in the database catch anything Python misses.
+- `rowcount` after an UPDATE: if two people use the same code at the same moment, the second one changes no rows, so only one wins.
+
+**Bugs and test gaps found along the way**
+- `"²".isdigit()` is True in Python, but `int("²")` crashes, so the proxy setting now uses `int()` with a clear error.
+- Sabotage checks found tests that could not fail: a logged-out test that CSRF refused before the login check ran, a code with one fixed character that still looked random, the 24 hours checked against the setting instead of my number, and a remove query that forgot which student. All fixed.
+- Three old cookie tests would have passed for the wrong reason once cookies needed `session_version`, so they now carry a valid one.
+
+**Shared files changed (for the pull request)**
+- `schema.sql` and `seed.py`: an `ip` column on `failed_logins`, a `session_version` column on `users`, and new tables `signup_attempts`, `link_codes`, `link_code_failures`, and `login_setup_codes`. Two new sample parents with no children (Marco Rivera, Grace Brooks) for trying link codes.
+- `templates/layout.html` was not changed. `static/styles.css`: additions only.
+- `.env.example`: the `TRUSTED_PROXY_COUNT` setting.
+- `tests/test_tables.py`: the new tables in the table list. `tests/test_failed_logins.py`: test inserts include an IP, and the sign-up outcomes test lists three outcomes. `tests/test_login.py`: the cookie test expects `session_version`, and three cookie tests carry a valid one.
+
+**Milestone 4 gaps now closed**
+- Lockout abuse (6), no per-computer limits (7), failed logins growing forever (9), password change not ending other logins (8), linking a student who signed up alone (1), a second parent (11), a child getting their own login (10), removing links (12).
+- Partly closed: "email already exists" at sign-up (5) is now limited to 10 answers per computer per hour, and a blocked computer gets the limit message before any email is checked.
+
+**Still open (later)**
+- Email sending: email verification, password reset, and a fully private "email already exists" message. No milestone covers email yet; Marcus and I need to decide where it goes and which service to use.
+- `booked_by` on sessions, so a removed parent's bookings can be traced. Belongs in milestone 5, since sessions are built there.
+- Combining two accounts for one student (an old duplicate), and migrating TutorOcean families. Both are admin work, from HSA's authorized export only.
+- The welcome questions still need checking with Denise and Kaylee.
+- Production must set `SESSION_COOKIE_SECURE=1`, `TRUSTED_PROXY_COUNT` to the real number of proxies, and run with debug off.
+
+**Designs for later (not decided yet)**
+- Shopify and twins: pick the child on this site before checkout and pass a signed token through Shopify, so the order lands on the right student. Orders without a token wait in a holding table for an admin to assign. A self-serve "claim this order" only after emails are verified.
+- Notifications: send to the student's own login email and every parent with an active link. Never to the unverified parent contact typed at sign-up.
+- Migration: a staff-reviewed list matching each TutorOcean account to a student here, so parent-held hours land on the right child.
+
+**Next**
+- Marcus and I read this pull request line by line before merging, since it touches logins and passwords.
+- Marcus: milestone 5 (booking), with `can_act_for` before every booking action and `booked_by` on sessions.
