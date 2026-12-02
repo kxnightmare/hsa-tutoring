@@ -1,0 +1,27 @@
+{#
+  choose_student.html: a parent picks which child a session is for (milestone 5).
+  Shown only when the parent has zero or several children (one child skips straight to the booking form).
+  Receives: slot (tutor_name, start_at) and children (each already checked with can_act_for).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Who is this session for? | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Who is this session for?</h1>
+    <p class="muted">{{ slot.tutor_name }} · {{ slot.start_at | boston_time }} (Boston time)</p>
+
+    {% if children %}
+        <ul class="child-list">
+            {% for child in children %}
+                <li>
+                    {# Each child's booking form has that child's id in the address, checked again there. #}
+                    <a href="{{ url_for('book_session', student_id=child.id, slot_id=slot.id) }}">{{ child.first_name }} {{ child.last_name }}</a>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>No children are linked to this account yet.</p>
+        <p><a href="{{ url_for('add_child') }}">Add a child</a> or <a href="{{ url_for('link_child') }}">link an existing child</a> first.</p>
+    {% endif %}
+{% endblock %}

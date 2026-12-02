@@ -53,6 +53,7 @@ from auth import (
     MAX_PASSWORD_LENGTH,
     email_problem,
     graduation_years,
+    has_hidden_characters,
     hash_link_code,
     ip_key,
     is_safe_next,
@@ -513,7 +514,7 @@ MAX_REVIEWS_SHOWN = 20
 # them would reveal when another student has a session.
 # Times are stored as text like 2026-12-01T21:00:00Z, which sorts in time order, so > and < work on it.
 PROFILE_SLOTS_SQL = """
-    SELECT start_at
+    SELECT id, start_at
     FROM availability_slots
     WHERE tutor_id = ?
         AND status = 'open'
@@ -534,10 +535,13 @@ def utc_now():
     return datetime.now(timezone.utc)
 
 
-def group_slots_by_day(rows):
+def group_slots_by_day(rows, make_item=None):
     """Turn slot rows (each with a UTC start_at) into Boston-time days, in order, like:
         [("Mon, Dec 1", ["4:00 PM", "5:00 PM"]), ("Tue, Dec 2", ["4:00 PM"])]
-    Grouping happens AFTER converting to Boston time, because 1 AM UTC on Dec 2 is still Dec 1 in Boston."""
+    Grouping happens AFTER converting to Boston time, because 1 AM UTC on Dec 2 is still Dec 1 in Boston.
+
+    make_item (optional) decides what goes in each day's list. By default it is the time label. The profile page
+    passes a function that also keeps each slot's id and whether it can be booked (milestone 5)."""
     days = []
     for row in rows:
         # Read the stored text, mark it as UTC, and convert it to Boston time.
@@ -547,12 +551,13 @@ def group_slots_by_day(rows):
         # lstrip("0") turns "04" into "4" (avoids %-I, which only works on a Mac).
         day_label = local.strftime(f"%a, %b {local.day}")
         time_label = local.strftime("%I").lstrip("0") + local.strftime(":%M %p")
+        item = make_item(row, time_label) if make_item else time_label
 
         # Rows arrive sorted by time, so a new day always starts a new group at the end of the list.
         if days and days[-1][0] == day_label:
-            days[-1][1].append(time_label)
+            days[-1][1].append(item)
         else:
-            days.append((day_label, [time_label]))
+            days.append((day_label, [item]))
     return days
 
 
@@ -593,13 +598,21 @@ def tutor_profile(tutor_id):
     window_end = now + timedelta(days=AVAILABILITY_DAYS)
     slot_rows = db.query(PROFILE_SLOTS_SQL, [tutor_id, now.strftime(UTC_FORMAT), window_end.strftime(UTC_FORMAT)])
 
+    # Milestone 5: each time also carries its slot id, and whether it is far enough ahead to book
+    # (BOOKING_NOTICE_HOURS, Marcus's decision). Sooner times are still shown, just without a Book link.
+    earliest_bookable = (now + timedelta(hours=BOOKING_NOTICE_HOURS)).strftime(UTC_FORMAT)
+
+    def slot_item(row, label):
+        return {"label": label, "slot_id": row["id"], "bookable": row["start_at"] >= earliest_bookable}
+
     return render_template(
         "profile.html",
         tutor=rows[0],
         reviews=reviews,
         max_reviews=MAX_REVIEWS_SHOWN,
-        open_days=group_slots_by_day(slot_rows),
+        open_days=group_slots_by_day(slot_rows, slot_item),
         availability_days=AVAILABILITY_DAYS,
+        notice_hours=BOOKING_NOTICE_HOURS,
     )
 
 
@@ -2188,3 +2201,292 @@ def logout():
     # Throw away everything in the login cookie.
     session.clear()
     return redirect(url_for("index"))
+
+
+# ============================================================
+# Booking (milestone 5, Marcus's decisions)
+#   /book/slot/<slot_id>                           who is this session for? (skipped for a student, or a parent with one child)
+#   /students/<student_id>/book/<slot_id>          the booking form: length, package, online or in person
+#   /students/<student_id>/sessions/<session_id>   one session's details (the confirmation page after booking)
+# The student id is always in the address, and every page checks can_act_for first (404 if not allowed).
+# The database checks everything again when the session is saved (who booked, open slots, hours, double booking).
+# ============================================================
+
+# A session must be booked at least this many hours ahead, so the tutor can see it and prepare.
+BOOKING_NOTICE_HOURS = 12
+
+# The lengths a family can book, in minutes: one slot, or two back-to-back slots.
+BOOKING_LENGTHS = (60, 120)
+
+# Location for in-person sessions: the same limits as the database (1 to 200 characters).
+MAX_LOCATION_LENGTH = 200
+
+SLOT_GONE_ERROR = "That time is no longer open. Pick another time on the tutor's page."
+NO_PACKAGE_ERROR = (
+    "None of {name}'s packages cover this tutor with enough hours left. "
+    "Buy more hours from HSA, then book again."
+)
+LENGTH_ERROR = "Choose one of the lengths offered."
+PACKAGE_ERROR = "Choose one of the packages offered."
+PACKAGE_TOO_SMALL_ERROR = "That package does not have enough hours left for this length."
+FORMAT_ERROR_BOOKING = "Choose online or in person."
+LOCATION_MISSING_ERROR = "Enter where to meet for an in-person session."
+BOOKING_RACE_ERROR = "Someone just took that time, or the hours ran out. Nothing was booked. Pick again."
+
+# The tutor's public name, the same rule as the profile page: the display name, or first name and last initial.
+PUBLIC_NAME_SQL = "COALESCE(tutor_profiles.display_name, users.first_name || ' ' || substr(users.last_name, 1, 1))"
+
+
+def minutes_label(minutes):
+    """120 -> "2 hours", 60 -> "1 hour", 90 -> "1 hour 30 minutes", 45 -> "45 minutes"."""
+    hours, extra = divmod(minutes, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours} hour" + ("s" if hours != 1 else ""))
+    if extra or not hours:
+        parts.append(f"{extra} minute" + ("s" if extra != 1 else ""))
+    return " ".join(parts)
+
+
+# Lets templates write {{ session.minutes | minutes_label }}.
+app.add_template_filter(minutes_label, "minutes_label")
+
+
+def bookable_slot(slot_id):
+    """The slot with its tutor's public details, or None if it cannot be booked right now.
+
+    Bookable means: the slot exists and is open, it starts at least BOOKING_NOTICE_HOURS from now and within the
+    AVAILABILITY_DAYS the profile page shows, and its tutor passes the same public rules as the profile page
+    (active, approved, searchable), so a hidden tutor cannot be booked by guessing a slot number.
+    """
+    if type(slot_id) is not int or not 1 <= slot_id <= SQLITE_MAX_INTEGER:
+        return None
+    now = utc_now()
+    earliest = (now + timedelta(hours=BOOKING_NOTICE_HOURS)).strftime(UTC_FORMAT)
+    latest = (now + timedelta(days=AVAILABILITY_DAYS)).strftime(UTC_FORMAT)
+    conditions = " AND ".join(PUBLIC_TUTOR_CONDITIONS)
+    return db.query(
+        f"""
+        SELECT availability_slots.id, availability_slots.tutor_id, availability_slots.start_at, availability_slots.end_at,
+               {PUBLIC_NAME_SQL} AS tutor_name,
+               tutor_profiles.offers_online, tutor_profiles.offers_in_person
+        FROM availability_slots
+        JOIN users ON users.id = availability_slots.tutor_id
+        JOIN tutor_profiles ON tutor_profiles.user_id = users.id
+        WHERE availability_slots.id = ? AND availability_slots.status = 'open'
+          AND availability_slots.start_at >= ? AND availability_slots.start_at < ?
+          AND {conditions}
+        """,
+        (slot_id, earliest, latest),
+        one=True,
+    )
+
+
+def booking_lengths(slot):
+    """The lengths that fit: 1 hour always, 2 hours only when the tutor's very next hour is open too."""
+    lengths = [BOOKING_LENGTHS[0]]
+    next_hour = db.query(
+        "SELECT 1 FROM availability_slots WHERE tutor_id = ? AND start_at = ? AND status = 'open'",
+        (slot["tutor_id"], slot["end_at"]),
+        one=True,
+    )
+    if next_hour:
+        lengths.append(BOOKING_LENGTHS[1])
+    return lengths
+
+
+def usable_purchases(student_id, tutor_id, minutes_needed):
+    """The student's packages that can pay for this tutor: active, assigned to the tutor, with enough minutes left.
+
+    Oldest first (Marcus's decision), so the first one offered gets used up first. Minutes left is always
+    worked out as purchased + adjusted - used, the same way the database's balance rule does.
+    """
+    return db.query(
+        """
+        SELECT purchases.id, packages.name AS package_name,
+               purchases.minutes_purchased + purchases.minutes_adjusted - purchases.minutes_used AS minutes_left
+        FROM purchases
+        JOIN packages ON packages.id = purchases.package_id
+        JOIN package_tutors ON package_tutors.package_id = purchases.package_id
+        WHERE purchases.student_id = ? AND purchases.status = 'active'
+          AND package_tutors.tutor_id = ? AND package_tutors.status = 'active'
+          AND purchases.minutes_purchased + purchases.minutes_adjusted - purchases.minutes_used >= ?
+        ORDER BY purchases.purchased_at, purchases.id
+        """,
+        (student_id, tutor_id, minutes_needed),
+    )
+
+
+def location_problem(location):
+    """A friendly message if an in-person location cannot be saved, or None if it is fine."""
+    if not location:
+        return LOCATION_MISSING_ERROR
+    if len(location) > MAX_LOCATION_LENGTH:
+        return f"Keep the location under {MAX_LOCATION_LENGTH} characters."
+    if has_hidden_characters(location):
+        return "The location can't contain tabs, line breaks, or other hidden characters."
+    # A location starting with = + or @ could run as a formula when an admin opens a spreadsheet export.
+    if location[0] in "=+@":
+        return "The location can't start with =, +, or @."
+    return None
+
+
+def bookable_student(student_id):
+    """The student's name if the logged-in person may book for them right now, otherwise None.
+
+    can_act_for covers who (the student, a linked parent, or an admin). The student must also be active,
+    because the database only books sessions for active students.
+    """
+    if not can_act_for(student_id):
+        return None
+    return db.query(
+        "SELECT id, first_name, last_name FROM users WHERE id = ? AND role = 'student' AND status = 'active'",
+        (student_id,),
+        one=True,
+    )
+
+
+@app.route("/book/slot/<int:slot_id>")
+@login_required
+def choose_student(slot_id):
+    slot = bookable_slot(slot_id)
+    if slot is None:
+        return render_template("slot_gone.html", message=SLOT_GONE_ERROR), 404
+
+    role = g.user["role"]
+    if role == "student":
+        return redirect(url_for("book_session", student_id=g.user["id"], slot_id=slot_id))
+
+    if role == "parent":
+        # The parent's children they can book for: active links, active students, oldest link first.
+        rows = db.query(
+            """
+            SELECT users.id, users.first_name, users.last_name FROM parent_students
+            JOIN users ON users.id = parent_students.student_id
+            WHERE parent_students.parent_id = ? AND parent_students.status = 'active' AND users.status = 'active'
+            ORDER BY parent_students.created_at, users.id
+            """,
+            (g.user["id"],),
+        )
+        children = [row for row in rows if can_act_for(row["id"])]
+        # Marcus's decision: one child skips the question.
+        if len(children) == 1:
+            return redirect(url_for("book_session", student_id=children[0]["id"], slot_id=slot_id))
+        return render_template("choose_student.html", slot=slot, children=children)
+
+    # Tutors do not book sessions. Admins book from a student's own booking address (a student picker comes in
+    # milestone 8 with the admin pages).
+    abort(403)
+
+
+@app.route("/students/<int:student_id>/book/<int:slot_id>", methods=["GET", "POST"])
+@login_required
+def book_session(student_id, slot_id):
+    # Who first: anyone not allowed gets the same 404 as a student who does not exist.
+    student = bookable_student(student_id)
+    if student is None:
+        abort(404)
+
+    slot = bookable_slot(slot_id)
+    if slot is None:
+        return render_template("slot_gone.html", message=SLOT_GONE_ERROR), 404
+
+    lengths = booking_lengths(slot)
+    # Packages are listed if they can pay for at least the shortest length. The chosen length is checked on submit.
+    purchases = usable_purchases(student_id, slot["tutor_id"], min(lengths))
+    formats = [code for code, offered in (("online", slot["offers_online"]), ("in_person", slot["offers_in_person"])) if offered]
+
+    def show(values, errors, status=200):
+        return render_template(
+            "book.html", student=student, slot=slot, lengths=lengths, purchases=purchases, formats=formats,
+            values=values, errors=errors, no_package=NO_PACKAGE_ERROR.format(name=student["first_name"]),
+        ), status
+
+    if request.method == "GET":
+        # Defaults: 1 hour, the oldest package, and the first format the tutor offers.
+        return show({
+            "minutes": str(lengths[0]),
+            "purchase_id": str(purchases[0]["id"]) if purchases else "",
+            "type": formats[0] if formats else "",
+            "location": "",
+        }, {})
+
+    values = {
+        "minutes": request.form.get("minutes", ""),
+        "purchase_id": request.form.get("purchase_id", ""),
+        "type": request.form.get("type", ""),
+        "location": request.form.get("location", "").strip(),
+    }
+    errors = {}
+
+    # Every choice must be one of the options this page offered. Numbers arrive as text, so they are compared as text.
+    minutes = next((length for length in lengths if str(length) == values["minutes"]), None)
+    if minutes is None:
+        errors["minutes"] = [LENGTH_ERROR]
+    purchase = next((row for row in purchases if str(row["id"]) == values["purchase_id"]), None)
+    if purchase is None:
+        errors["purchase_id"] = [PACKAGE_ERROR]
+    elif minutes is not None and purchase["minutes_left"] < minutes:
+        errors["purchase_id"] = [PACKAGE_TOO_SMALL_ERROR]
+    if values["type"] not in formats:
+        errors["type"] = [FORMAT_ERROR_BOOKING]
+    location = None
+    if values["type"] == "in_person":
+        problem = location_problem(values["location"])
+        if problem:
+            errors["location"] = [problem]
+        else:
+            location = values["location"]
+    if errors:
+        return show(values, errors, 400)
+
+    end_at = (datetime.strptime(slot["start_at"], UTC_FORMAT) + timedelta(minutes=minutes)).strftime(UTC_FORMAT)
+    try:
+        with db.transaction() as con:
+            session_id = con.execute(
+                """
+                INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type, location)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (slot["tutor_id"], student_id, purchase["id"], g.user["id"], slot["start_at"], minutes, end_at,
+                 values["type"], location),
+            ).lastrowid
+    except sqlite3.IntegrityError:
+        # The database refused: usually someone took the time a moment ago, or the hours were used elsewhere.
+        # Nothing was saved (the transaction was undone).
+        return show(values, {"form": [BOOKING_RACE_ERROR]}, 409)
+
+    flash("Booked.")
+    return redirect(url_for("session_detail", student_id=student_id, session_id=session_id))
+
+
+@app.route("/students/<int:student_id>/sessions/<int:session_id>")
+@login_required
+def session_detail(student_id, session_id):
+    # can_act_for first. The session must also belong to THIS student, so changing either number in the
+    # address can never show someone else's session.
+    if not can_act_for(student_id) or session_id > SQLITE_MAX_INTEGER:
+        abort(404)
+    booked = db.query(
+        f"""
+        SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.type, sessions.location, sessions.meeting_link,
+               sessions.status, {PUBLIC_NAME_SQL} AS tutor_name, sessions.tutor_id,
+               packages.name AS package_name,
+               purchases.minutes_purchased + purchases.minutes_adjusted - purchases.minutes_used AS minutes_left,
+               booker.first_name AS booked_by_first, booker.last_name AS booked_by_last,
+               students.first_name AS student_first, students.last_name AS student_last
+        FROM sessions
+        JOIN users ON users.id = sessions.tutor_id
+        JOIN tutor_profiles ON tutor_profiles.user_id = sessions.tutor_id
+        JOIN purchases ON purchases.id = sessions.purchase_id
+        JOIN packages ON packages.id = purchases.package_id
+        JOIN users AS booker ON booker.id = sessions.booked_by
+        JOIN users AS students ON students.id = sessions.student_id
+        WHERE sessions.id = ? AND sessions.student_id = ?
+        """,
+        (session_id, student_id),
+        one=True,
+    )
+    if booked is None:
+        abort(404)
+    return render_template("session.html", session_row=booked, student_id=student_id)
