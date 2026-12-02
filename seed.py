@@ -135,6 +135,12 @@ def main():
         db.execute("INSERT INTO parent_students (parent_id, student_id) VALUES (?, ?)", (parent_id, child_id))
         students[child_first] = child_id
 
+    # --- A second parent with no children linked yet, for trying link codes ---
+    # Sofia's other parent (a separate household) links with a code Paula makes, and Ella's parent links
+    # with a code Ella makes. Neither link exists yet, so both flows can be tried from the start.
+    add_user(password_hash, "parent", "Marco", "Rivera", "marco.rivera@example.edu")
+    add_user(password_hash, "parent", "Grace", "Brooks", "grace.brooks@example.edu")
+
     # --- Student profiles (graduation year and optional parent contact) and welcome-step answers ---
     # Graduation years are counted from the current year, so the seed data never goes stale.
     this_year = today.year
@@ -282,7 +288,7 @@ def main():
     for table in ["users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
                   "packages", "package_tutors", "purchases", "sessions", "reviews", "parent_students",
                   "student_profiles", "student_intake", "student_intake_subjects", "failed_logins",
-                  "signup_attempts"]:
+                  "signup_attempts", "link_codes", "link_code_failures"]:
         count = db.query(f"SELECT count(*) AS n FROM {table}", one=True)["n"]  # table names come from the list above, never from user input
         print(f"{table:24} {count}")
 

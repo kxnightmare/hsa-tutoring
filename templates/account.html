@@ -1,8 +1,10 @@
 {#
   account.html shows the logged-in person their own account (milestone 4).
   It only receives: me (name, email, role), role_label, profile (a student's graduation year),
-  intake (a student's welcome answers as labels, or None), children (a parent's actively linked
-  children, each already checked with can_act_for), and can_add_child (a parent under the limit).
+  intake (a student's welcome answers as labels, or None), parents (a student's linked parents),
+  my_code_expires (when a student's active link code ends, or None), children (a parent's actively linked
+  children, each already checked with can_act_for, with no_login and code_expires), and can_add_child
+  (a parent under the limit).
   Jinja escapes every value automatically, so nothing typed into a name can run as code.
 #}
 {% extends "layout.html" %}
@@ -50,6 +52,32 @@
         {% endif %}
     {% endif %}
 
+    {# A student sees every parent who can act for them, and can create a link code for a new one. #}
+    {% if me.role == "student" %}
+        <h2>Parents and guardians</h2>
+        {% if parents %}
+            <ul class="child-list">
+                {% for parent in parents %}
+                    <li>{{ parent.first_name }} {{ parent.last_name }}</li>
+                {% endfor %}
+            </ul>
+        {% else %}
+            <p class="muted">No parent or guardian is linked.</p>
+        {% endif %}
+        {% if my_code_expires %}
+            <p class="muted">A link code is active until {{ my_code_expires | boston_time }}.</p>
+            <form class="inline-form" method="post" action="{{ url_for('cancel_link_code', student_id=me.id) }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit">Cancel the code</button>
+            </form>
+        {% endif %}
+        <form class="inline-form" method="post" action="{{ url_for('make_link_code', student_id=me.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit">{% if my_code_expires %}Create a new link code{% else %}Create a link code{% endif %}</button>
+        </form>
+        <p class="muted">A parent enters the code to manage tutoring for this account. Sessions and packages stay here.</p>
+    {% endif %}
+
     {# Only parents get this section. #}
     {% if me.role == "parent" %}
         <h2>Children</h2>
@@ -65,6 +93,16 @@
                         <a class="child-action" href="{{ url_for('student_welcome', student_id=child.id) }}">
                             {% if child.has_intake %}Change answers{% else %}Finish welcome questions{% endif %}
                         </a>
+                        {# A child with no login: this parent can invite a second parent with a link code. #}
+                        {% if child.no_login %}
+                            <form class="inline-form child-action" method="post" action="{{ url_for('make_link_code', student_id=child.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button type="submit">Invite another parent</button>
+                            </form>
+                            {% if child.code_expires %}
+                                <span class="muted">Code active until {{ child.code_expires | boston_time }}</span>
+                            {% endif %}
+                        {% endif %}
                     </li>
                 {% endfor %}
             </ul>
@@ -73,6 +111,8 @@
         {% endif %}
         {% if can_add_child %}
             <p><a href="{{ url_for('add_child') }}">Add a child</a></p>
+            <p><a href="{{ url_for('link_child') }}">Link an existing child</a>
+               <span class="muted">(a child who already has an account)</span></p>
         {% endif %}
     {% endif %}
 

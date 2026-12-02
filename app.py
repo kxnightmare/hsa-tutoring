@@ -53,10 +53,13 @@ from auth import (
     MAX_PASSWORD_LENGTH,
     email_problem,
     graduation_years,
+    hash_link_code,
     ip_key,
     is_safe_next,
     name_problem,
+    new_link_code,
     normalize_email,
+    normalize_link_code,
     password_problems,
 )
 
@@ -663,7 +666,7 @@ def client_ip():
 
 
 def delete_old_records(con):
-    """Delete failed logins and sign-up attempts older than RECORD_KEEP_DAYS, because they hold IP addresses.
+    """Delete failed logins, sign-up attempts, and wrong link codes older than RECORD_KEEP_DAYS (they hold IP addresses).
 
     Runs each time a new row is recorded, so cleanup happens on its own and nobody has to remember it.
     The created_at indexes keep it quick: the database jumps straight to the old rows.
@@ -671,6 +674,7 @@ def delete_old_records(con):
     cutoff = (utc_now() - timedelta(days=RECORD_KEEP_DAYS)).strftime(UTC_FORMAT)
     con.execute("DELETE FROM failed_logins WHERE created_at < ?", (cutoff,))
     con.execute("DELETE FROM signup_attempts WHERE created_at < ?", (cutoff,))
+    con.execute("DELETE FROM link_code_failures WHERE created_at < ?", (cutoff,))
 
 
 def record_failed_login(email, ip):
@@ -1037,9 +1041,22 @@ def account():
     # A student's own graduation year (if a profile exists) and welcome answers (if given).
     profile = None
     intake = None
+    parents = []
+    my_code_expires = None
     if me["role"] == "student":
         profile = db.query("SELECT graduation_year FROM student_profiles WHERE user_id = ?", (me["id"],), one=True)
         intake = account_intake_summary(me["id"])
+        # The parents who can act for this student (active links only), so the student always knows who has access.
+        parents = db.query(
+            """
+            SELECT users.first_name, users.last_name FROM parent_students
+            JOIN users ON users.id = parent_students.parent_id
+            WHERE parent_students.student_id = ? AND parent_students.status = 'active'
+            ORDER BY parent_students.created_at, users.id
+            """,
+            (me["id"],),
+        )
+        my_code_expires = active_link_code_expiry(me["id"])
 
     # A parent's children: only ACTIVE links, oldest link first. Each child also passes can_act_for,
     # so this list can never show a child the parent is not allowed to act for.
@@ -1048,7 +1065,8 @@ def account():
         rows = db.query(
             """
             SELECT users.id, users.first_name, users.last_name, student_profiles.graduation_year,
-                   student_intake.student_id IS NOT NULL AS has_intake
+                   student_intake.student_id IS NOT NULL AS has_intake,
+                   users.email IS NULL AS no_login
             FROM parent_students
             JOIN users ON users.id = parent_students.student_id
             LEFT JOIN student_profiles ON student_profiles.user_id = users.id
@@ -1058,7 +1076,10 @@ def account():
             """,
             (me["id"],),
         )
-        children = [row for row in rows if can_act_for(row["id"])]
+        # dict(row) makes each row editable, so the child's active link code (if any) can be added.
+        children = [dict(row) for row in rows if can_act_for(row["id"])]
+        for child in children:
+            child["code_expires"] = active_link_code_expiry(child["id"]) if child["no_login"] else None
 
     return render_template(
         "account.html",
@@ -1066,6 +1087,8 @@ def account():
         role_label=ROLE_LABELS.get(me["role"], me["role"]),
         profile=profile,
         intake=intake,
+        parents=parents,
+        my_code_expires=my_code_expires,
         children=children,
         can_add_child=me["role"] == "parent" and active_child_count(me["id"]) < MAX_CHILDREN,
     )
@@ -1159,6 +1182,224 @@ def logout_others():
     with db.transaction() as con:
         end_other_logins(con, g.user["id"])
     flash("Logged out of every other browser.")
+    return redirect(url_for("account"))
+
+
+# ============================================================
+# Link codes (milestone 4 follow-up, Budom's decisions): linking a parent to a student who already exists,
+# instead of "Add a child" making a duplicate.
+#   POST /students/<id>/link-code         make a code (the student themself, or a parent of a child with no login)
+#   POST /students/<id>/link-code/cancel  call off the active code
+#   /children/link                        a parent types a code, sees who it links, and confirms
+# A code works once, for LINK_CODE_HOURS. Only its scrambled form is stored, so it is shown exactly once.
+# ============================================================
+
+LINK_CODE_HOURS = 24
+
+# Wrong codes allowed in LINK_CODE_WINDOW_MINUTES, per parent account and per computer.
+MAX_WRONG_LINK_CODES_PER_PARENT = 10
+MAX_WRONG_LINK_CODES_PER_IP = 50
+LINK_CODE_WINDOW_MINUTES = 60
+
+LINK_CODE_FORMAT_ERROR = "Enter the 8-character code, like K7QM-4XRP."
+# One message for a code that never existed, expired, was used, or was cancelled, so a guesser learns nothing.
+LINK_CODE_WRONG_ERROR = "That code doesn't work. Check it, or ask for a new one."
+LINK_CODE_LOCKED_ERROR = "Too many wrong codes. Try again in an hour."
+LINK_ALREADY_ERROR = "This child is already linked to this account."
+
+
+def can_make_link_code(student_id):
+    """True if the logged-in person may make (or cancel) a link code for this student. Budom's rule:
+
+      - a student with their own login: only that student, so they agree to every parent who gets access.
+      - a child with no login: a parent who manages them (can_act_for checks the active link).
+      - nobody else, including admins (admin tools come in milestone 8).
+    The database checks the same rule again (the link_codes_who_can_create trigger).
+    """
+    if not can_act_for(student_id):
+        return False
+    student = db.query("SELECT email FROM users WHERE id = ?", (student_id,), one=True)
+    if g.user["role"] == "student":
+        # can_act_for already made sure a student only reaches themself.
+        return student["email"] is not None
+    if g.user["role"] == "parent":
+        return student["email"] is None
+    return False
+
+
+def active_link_code_expiry(student_id):
+    """When this student's active, unexpired code stops working (UTC text), or None if there is none."""
+    row = db.query(
+        "SELECT expires_at FROM link_codes WHERE student_id = ? AND status = 'active' AND expires_at > ?",
+        (student_id, utc_now().strftime(UTC_FORMAT)),
+        one=True,
+    )
+    return row["expires_at"] if row else None
+
+
+def find_usable_link_code(normalized_code):
+    """The code's row joined with the student's details, or None if the code cannot be used right now.
+
+    Usable means: the scrambled code matches, it is still active, it has not expired, the student is not
+    deactivated, and the rule about who made it still holds today. (A parent's code for a child stops
+    working if that parent's link ended, or if the child has since got a login of their own.)
+    """
+    row = db.query(
+        """
+        SELECT link_codes.id, link_codes.student_id, link_codes.created_by,
+               users.first_name, users.last_name, users.email, users.status,
+               student_profiles.graduation_year
+        FROM link_codes
+        JOIN users ON users.id = link_codes.student_id
+        LEFT JOIN student_profiles ON student_profiles.user_id = users.id
+        WHERE link_codes.code_hash = ? AND link_codes.status = 'active' AND link_codes.expires_at > ?
+        """,
+        (hash_link_code(normalized_code), utc_now().strftime(UTC_FORMAT)),
+        one=True,
+    )
+    if row is None or row["status"] == "deactivated":
+        return None
+    if row["created_by"] == row["student_id"]:
+        # Made by the student: still fine as long as they have a login.
+        return row if row["email"] is not None else None
+    # Made by a parent: only while the child has no login and that parent's link is still active.
+    still_linked = db.query(
+        "SELECT 1 FROM parent_students WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+        (row["created_by"], row["student_id"]),
+        one=True,
+    )
+    return row if row["email"] is None and still_linked else None
+
+
+def link_code_is_locked(parent_id, ip):
+    """True if this parent account or this computer has typed too many wrong codes recently."""
+    cutoff = (utc_now() - timedelta(minutes=LINK_CODE_WINDOW_MINUTES)).strftime(UTC_FORMAT)
+    by_parent = db.query(
+        "SELECT count(*) AS n FROM link_code_failures WHERE parent_id = ? AND created_at > ?", (parent_id, cutoff), one=True
+    )["n"]
+    by_ip = db.query(
+        "SELECT count(*) AS n FROM link_code_failures WHERE ip = ? AND created_at > ?", (ip, cutoff), one=True
+    )["n"]
+    return by_parent >= MAX_WRONG_LINK_CODES_PER_PARENT or by_ip >= MAX_WRONG_LINK_CODES_PER_IP
+
+
+def record_wrong_link_code(parent_id, ip):
+    """Record one wrong code for the limit, then clean out old records."""
+    now_text = utc_now().strftime(UTC_FORMAT)
+    with db.transaction() as con:
+        con.execute(
+            "INSERT INTO link_code_failures (parent_id, ip, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (parent_id, ip, now_text, now_text),
+        )
+        delete_old_records(con)
+
+
+@app.route("/students/<int:student_id>/link-code", methods=["POST"])
+@login_required
+def make_link_code(student_id):
+    # 404 for anyone not allowed, so changing the number in the address reveals nothing.
+    if not can_make_link_code(student_id):
+        abort(404)
+
+    code = new_link_code()
+    now = utc_now()
+    expires_at = (now + timedelta(hours=LINK_CODE_HOURS)).strftime(UTC_FORMAT)
+    now_text = now.strftime(UTC_FORMAT)
+
+    # One transaction: cancel any older active code, then save the new one (only ever one active code).
+    with db.transaction() as con:
+        con.execute("UPDATE link_codes SET status = 'cancelled' WHERE student_id = ? AND status = 'active'", (student_id,))
+        con.execute(
+            "INSERT INTO link_codes (student_id, created_by, code_hash, expires_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (student_id, g.user["id"], hash_link_code(normalize_link_code(code)), expires_at, now_text, now_text),
+        )
+
+    student = db.query("SELECT first_name, last_name FROM users WHERE id = ?", (student_id,), one=True)
+    # The page is the response to the POST (not a redirect), because the code is not stored anywhere it
+    # could be shown again. Reloading makes a fresh code, which cancels this one.
+    return render_template(
+        "link_code.html", code=code, student=student, expires_at=expires_at,
+        for_self=g.user["id"] == student_id, student_id=student_id,
+    )
+
+
+@app.route("/students/<int:student_id>/link-code/cancel", methods=["POST"])
+@login_required
+def cancel_link_code(student_id):
+    if not can_make_link_code(student_id):
+        abort(404)
+    with db.transaction() as con:
+        con.execute("UPDATE link_codes SET status = 'cancelled' WHERE student_id = ? AND status = 'active'", (student_id,))
+    flash("Link code cancelled.")
+    return redirect(url_for("account"))
+
+
+class LinkCodeAlreadyUsed(Exception):
+    """Raised inside the linking transaction when the code was used by someone else a moment earlier."""
+
+
+@app.route("/children/link", methods=["GET", "POST"])
+@role_required("parent")
+def link_child():
+    def show_form(error=None, status=200, code=""):
+        return render_template("link_child.html", error=error, code=code), status
+
+    if request.method == "GET":
+        return show_form()
+
+    ip = client_ip()
+    # Too many wrong codes: nothing is checked at all until the hour has passed.
+    if link_code_is_locked(g.user["id"], ip):
+        return show_form(LINK_CODE_LOCKED_ERROR, 429)
+
+    typed = request.form.get("code", "")
+    code = normalize_link_code(typed)
+    if not code:
+        # Not even the shape of a code (a typo, not a guess), so it is not recorded.
+        return show_form(LINK_CODE_FORMAT_ERROR, 400, typed[:20])
+
+    found = find_usable_link_code(code)
+    if found is None:
+        record_wrong_link_code(g.user["id"], ip)
+        return show_form(LINK_CODE_WRONG_ERROR, 400, typed[:20])
+
+    already = db.query(
+        "SELECT 1 FROM parent_students WHERE parent_id = ? AND student_id = ? AND status = 'active'",
+        (g.user["id"], found["student_id"]),
+        one=True,
+    )
+    if already:
+        return show_form(LINK_ALREADY_ERROR, 400)
+    if active_child_count(g.user["id"]) >= MAX_CHILDREN:
+        return show_form(CHILD_LIMIT_ERROR, 400)
+
+    # First submit: show who the code links, with Confirm and Cancel (Budom's decision). Nothing is saved yet.
+    if request.form.get("step") != "confirm":
+        return render_template("link_confirm.html", student=found, code=code)
+
+    # Confirmed. One transaction: use up the code, then make (or bring back) the link.
+    now_text = utc_now().strftime(UTC_FORMAT)
+    try:
+        with db.transaction() as con:
+            # "AND status = 'active'" means only one parent can ever use a code, even two at the same moment:
+            # the second one updates no rows (rowcount 0), and everything is undone.
+            used = con.execute(
+                "UPDATE link_codes SET status = 'used', used_by = ?, used_at = ? WHERE id = ? AND status = 'active'",
+                (g.user["id"], now_text, found["id"]),
+            ).rowcount
+            if used != 1:
+                raise LinkCodeAlreadyUsed()
+            # A link that was removed before is switched back on, since link rows are never deleted.
+            con.execute(
+                "INSERT INTO parent_students (parent_id, student_id) VALUES (?, ?) "
+                "ON CONFLICT (parent_id, student_id) DO UPDATE SET status = 'active'",
+                (g.user["id"], found["student_id"]),
+            )
+    except LinkCodeAlreadyUsed:
+        return show_form(LINK_CODE_WRONG_ERROR, 400)
+
+    flash(f"Linked {found['first_name']}.")
     return redirect(url_for("account"))
 
 

@@ -1,0 +1,30 @@
+{#
+  link_child.html: a parent types a link code to link a child who already has an account (milestone 4 follow-up).
+  Receives: error (a message, or None) and code (what was typed, only after a mistake, cut to 20 characters).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Link an existing child | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Link an existing child</h1>
+    <p class="muted">For a child who already has an HSA Tutoring account. The child creates a link code under Account
+       and shares it. For a child managed by another parent, that parent creates the code.</p>
+
+    {% if error %}
+        <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+
+    <form class="auth-form" method="post" action="{{ url_for('link_child') }}" novalidate>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+        {# autocomplete="off": a code is used once, so browsers should not offer old ones. #}
+        <label for="code">Link code</label>
+        <input id="code" name="code" type="text" value="{{ code }}" autocomplete="off" autocapitalize="characters"
+               spellcheck="false" maxlength="20" placeholder="K7QM-4XRP" required autofocus>
+
+        <button type="submit">Continue</button>
+    </form>
+
+    <p class="muted"><a href="{{ url_for('account') }}">Back to Account</a></p>
+{% endblock %}

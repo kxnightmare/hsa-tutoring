@@ -21,6 +21,8 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS link_code_failures;
+DROP TABLE IF EXISTS link_codes;
 DROP TABLE IF EXISTS signup_attempts;
 DROP TABLE IF EXISTS failed_logins;
 DROP TABLE IF EXISTS student_intake_subjects;
@@ -1243,4 +1245,172 @@ BEFORE DELETE ON signup_attempts
 FOR EACH ROW WHEN OLD.created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')
 BEGIN
     SELECT RAISE(ABORT, 'Sign-up attempts less than a day old are never deleted.');
+END;
+
+
+-- ============================================================
+-- link_codes: one-time codes that link a parent to a student who already has an account
+-- (milestone 4 follow-up). This fixes duplicate students: instead of "Add a child" making a second copy,
+-- the student (or the parent who manages a child with no login) makes a code, and the parent enters it.
+-- Budom's decisions: a code works for 24 hours and only once, and for a student with their own login,
+-- only that student can make a code (so a student always agrees to every parent who gets access).
+-- Rows are never deleted, so there is always a record of how each parent link was made.
+-- ============================================================
+
+CREATE TABLE link_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- The student the code links a parent to.
+    student_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- Who made the code: the student themself, or a parent who manages a child with no login (checked below).
+    created_by INTEGER NOT NULL REFERENCES users(id),
+
+    -- code_hash: the SHA-256 scramble of the code (auth.hash_link_code), never the code itself, so copying
+    -- the database gives nobody a usable code. Exactly 64 characters from 0-9 and a-f.
+    -- UNIQUE: two codes can never scramble to the same value, so a typed code finds at most one row.
+    code_hash TEXT NOT NULL UNIQUE CHECK (length(code_hash) = 64 AND NOT (code_hash GLOB '*[^0-9a-f]*')),
+
+    -- 'active' can be used (until expires_at), 'used' linked a parent, 'cancelled' was replaced or called off.
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'used', 'cancelled')),
+
+    -- When the code stops working (24 hours after it was made, set in Python).
+    expires_at TEXT NOT NULL CHECK (expires_at IS strftime('%Y-%m-%dT%H:%M:%SZ', expires_at)),
+
+    -- Which parent used the code, and when. Both empty until it is used.
+    used_by INTEGER REFERENCES users(id),
+    used_at TEXT CHECK (used_at IS NULL OR used_at IS strftime('%Y-%m-%dT%H:%M:%SZ', used_at)),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- A used code names who used it and when; any other code names neither.
+    CHECK ((status = 'used') = (used_by IS NOT NULL)),
+    CHECK ((used_by IS NULL) = (used_at IS NULL)),
+    -- A code must expire after it was made.
+    CHECK (expires_at > created_at)
+);
+
+-- At most one active code per student. Making a new code cancels the old one first (in app.py).
+-- A "partial" index only covers the rows matching its WHERE, so used and cancelled codes do not count.
+CREATE UNIQUE INDEX link_codes_one_active_per_student ON link_codes (student_id) WHERE status = 'active';
+
+-- Who may make a code (Budom's rule, enforced here as well as in Python):
+--   the student themself, if they have their own login, or
+--   a parent with an ACTIVE link to the student, only if the student has NO login of their own.
+CREATE TRIGGER link_codes_who_can_create
+BEFORE INSERT ON link_codes
+FOR EACH ROW WHEN NOT (
+    (SELECT role FROM users WHERE id = NEW.student_id) IS 'student'
+    AND (
+        (NEW.created_by = NEW.student_id AND (SELECT email FROM users WHERE id = NEW.student_id) IS NOT NULL)
+        OR (
+            (SELECT email FROM users WHERE id = NEW.student_id) IS NULL
+            AND EXISTS (
+                SELECT 1 FROM parent_students
+                WHERE parent_id = NEW.created_by AND student_id = NEW.student_id AND status = 'active'
+            )
+        )
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Only the student, or a parent managing a child with no login, can make a link code.');
+END;
+
+-- A new code always starts active and unused.
+CREATE TRIGGER link_codes_start_active
+BEFORE INSERT ON link_codes
+FOR EACH ROW WHEN NEW.status IS NOT 'active'
+BEGIN
+    SELECT RAISE(ABORT, 'A new link code must start active.');
+END;
+
+-- What a code is for can never change after it is made.
+CREATE TRIGGER link_codes_details_are_fixed
+BEFORE UPDATE OF student_id, created_by, code_hash, expires_at, created_at ON link_codes
+FOR EACH ROW WHEN NEW.student_id IS NOT OLD.student_id OR NEW.created_by IS NOT OLD.created_by
+    OR NEW.code_hash IS NOT OLD.code_hash OR NEW.expires_at IS NOT OLD.expires_at OR NEW.created_at IS NOT OLD.created_at
+BEGIN
+    SELECT RAISE(ABORT, 'A link code cannot be changed. Cancel it and make a new one.');
+END;
+
+-- Only an active code can change status, so a used or cancelled code can never come back to life.
+CREATE TRIGGER link_codes_one_way_status
+BEFORE UPDATE OF status ON link_codes
+FOR EACH ROW WHEN OLD.status IS NOT 'active' AND NEW.status IS NOT OLD.status
+BEGIN
+    SELECT RAISE(ABORT, 'A used or cancelled link code cannot change again.');
+END;
+
+-- Only a parent account can use a code.
+CREATE TRIGGER link_codes_used_by_a_parent
+BEFORE UPDATE OF used_by ON link_codes
+FOR EACH ROW WHEN NEW.used_by IS NOT NULL AND (SELECT role FROM users WHERE id = NEW.used_by) IS NOT 'parent'
+BEGIN
+    SELECT RAISE(ABORT, 'Only a parent account can use a link code.');
+END;
+
+CREATE TRIGGER link_codes_no_delete
+BEFORE DELETE ON link_codes
+BEGIN
+    SELECT RAISE(ABORT, 'Link codes are never deleted. Set status to cancelled instead.');
+END;
+
+CREATE TRIGGER link_codes_touch_updated_at
+AFTER UPDATE ON link_codes
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE link_codes SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;
+END;
+
+
+-- ============================================================
+-- link_code_failures: one row for every wrong link code a parent types (milestone 4 follow-up).
+-- Used for rate limiting: 10 wrong codes per parent account, and 50 per computer, in one hour.
+-- (The numbers live in Python.) Holds IP addresses, so rows are deleted after 30 days like failed_logins.
+-- ============================================================
+
+CREATE TABLE link_code_failures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- The parent account that typed the wrong code.
+    parent_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- ip: the same format and rules as failed_logins.ip.
+    ip TEXT NOT NULL CHECK (
+        length(ip) BETWEEN 1 AND 64 AND instr(ip, char(0)) = 0
+        AND NOT (ip GLOB '*[' || char(9, 10, 13, 32) || ']*')
+    ),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    -- Never edited, so it always equals created_at (every table has one, project rule 2).
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+-- Fast counting per parent and per computer, and fast cleanup of old rows.
+CREATE INDEX link_code_failures_by_parent_and_time ON link_code_failures (parent_id, created_at);
+CREATE INDEX link_code_failures_by_ip_and_time ON link_code_failures (ip, created_at);
+CREATE INDEX link_code_failures_by_time ON link_code_failures (created_at);
+
+-- A record of what happened: never edited, so the limit cannot be reset by changing times.
+CREATE TRIGGER link_code_failures_no_update
+BEFORE UPDATE ON link_code_failures
+BEGIN
+    SELECT RAISE(ABORT, 'Link code failures are a record and are never edited.');
+END;
+
+-- Deleted only once at least a day old (the 30-day cleanup), so the hourly limit cannot be reset by deleting.
+CREATE TRIGGER link_code_failures_no_delete
+BEFORE DELETE ON link_code_failures
+FOR EACH ROW WHEN OLD.created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')
+BEGIN
+    SELECT RAISE(ABORT, 'Link code failures less than a day old are never deleted.');
 END;
