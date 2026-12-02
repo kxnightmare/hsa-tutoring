@@ -418,6 +418,7 @@ class TestSignupLimit(SignupTestCase, LimitHelpers):
         client = self.client_at(STRANGER)
         with client.session_transaction() as sess:
             sess["user_id"] = 2  # Paula
+            sess["session_version"] = 1
         html = client.get("/children/new").get_data(as_text=True)
         token = html.split('name="csrf_token" value="')[1].split('"')[0]
         form = {"csrf_token": token, "first_name": "Leo", "last_name": "Rivera", "graduation_year": "2030",

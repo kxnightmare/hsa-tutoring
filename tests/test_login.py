@@ -274,12 +274,14 @@ class TestLoginCookie(LoginTestCase):
         self.assertIn("HttpOnly", header)
         self.assertIn("SameSite=Lax", header)
 
-    def test_cookie_holds_only_the_user_id(self):
+    def test_cookie_holds_only_the_user_id_and_session_version(self):
         self.login("sam@example.edu")
         with self.client.session_transaction() as sess:
             # csrf_token is Flask-WTF's own value and _permanent is Flask's "Keep me signed in" marker.
+            # session_version is a plain counter (milestone 4 follow-up) that ends old logins.
             # Nothing else: no role, no name, no email, no hash.
-            self.assertEqual(set(sess.keys()) - {"csrf_token", "_permanent"}, {"user_id"})
+            self.assertEqual(set(sess.keys()) - {"csrf_token", "_permanent"}, {"user_id", "session_version"})
+            self.assertEqual(sess["session_version"], 1)
 
     def test_planted_session_values_do_not_survive_login(self):
         # Session fixation: anything in the session before login is wiped.
@@ -321,8 +323,10 @@ class TestLoginCookie(LoginTestCase):
         self.assertIsNone(self.logged_in_id())  # the cookie was cleared, not just ignored
 
     def test_cookie_for_a_missing_account_is_cleared(self):
+        # session_version 1 is valid, so only the missing account can be the reason it is refused.
         with self.client.session_transaction() as sess:
             sess["user_id"] = 999
+            sess["session_version"] = 1
         self.assertEqual(self.client.get("/").status_code, 200)
         self.assertIsNone(self.logged_in_id())
 
@@ -332,14 +336,17 @@ class TestLoginCookie(LoginTestCase):
                 client = app.test_client()
                 with client.session_transaction() as sess:
                     sess["user_id"] = junk
+                    sess["session_version"] = 1
                 response = client.get("/")
                 self.assertEqual(response.status_code, 200)
                 self.assertNotIn("Hi, ", response.get_data(as_text=True))
 
     def test_cookie_pointing_at_a_login_free_child_is_refused(self):
         # Even with a validly signed cookie naming Maya, a child with no login can never be "logged in".
+        # Maya's session_version is 1 too, so only the missing login can be the reason it is refused.
         with self.client.session_transaction() as sess:
             sess["user_id"] = 5
+            sess["session_version"] = 1
         self.assertNotIn("Hi, Maya", self.client.get("/").get_data(as_text=True))
         self.assertIsNone(self.logged_in_id())
 

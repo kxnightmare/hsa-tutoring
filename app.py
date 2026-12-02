@@ -673,6 +673,20 @@ def delete_old_records(con):
     con.execute("DELETE FROM signup_attempts WHERE created_at < ?", (cutoff,))
 
 
+def record_failed_login(email, ip):
+    """Record one wrong password for this email and computer (the login page and the change-password page)."""
+    # One transaction, so the new failure and the cleanup of old ones are saved together.
+    # The time comes from utc_now() (not the database's clock) so the lockout count and this record
+    # always agree, and tests can move the clock.
+    now_text = utc_now().strftime(UTC_FORMAT)
+    with db.transaction() as con:
+        con.execute(
+            "INSERT INTO failed_logins (email, ip, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (email, ip, now_text, now_text),
+        )
+        delete_old_records(con)
+
+
 def login_is_locked(email, ip):
     """True if any of the three login limits has been reached for this email and computer."""
     # The cutoff time is worked out in Python with utc_now(), so tests can move the clock.
@@ -726,13 +740,21 @@ def load_logged_in_user():
     # So a deactivated account is logged out on its very next click, not when the cookie expires.
     # "email IS NOT NULL" makes sure a child with no login of their own can never be a logged-in user.
     user = db.query(
-        "SELECT id, role, first_name FROM users WHERE id = ? AND status IN (?, ?) AND email IS NOT NULL",
+        "SELECT id, role, first_name, session_version FROM users WHERE id = ? AND status IN (?, ?) AND email IS NOT NULL",
         (user_id, *LOGIN_STATUSES),
         one=True,
     )
 
     if user is None:
         # The account is gone, deactivated, or the id is junk: throw the whole cookie away.
+        session.clear()
+        return
+
+    # The cookie must carry the account's current session_version. After a password change or
+    # "Log out everywhere else", the account's number went up, so every older cookie fails here.
+    # A cookie with no number at all (or a non-number) fails too. "is not" with type() refuses True and 1.0.
+    cookie_version = session.get("session_version")
+    if type(cookie_version) is not int or cookie_version != user["session_version"]:
         session.clear()
         return
 
@@ -745,6 +767,12 @@ def start_logged_in_session(user_id, remember):
     # before login ("session fixation"), it does not survive into the logged-in session.
     session.clear()
     session["user_id"] = user_id
+
+    # The account's current session_version goes into the cookie, so this login keeps working
+    # until the next password change or "Log out everywhere else".
+    session["session_version"] = db.query(
+        "SELECT session_version FROM users WHERE id = ?", (user_id,), one=True
+    )["session_version"]
 
     # permanent = True keeps the cookie for PERMANENT_SESSION_LIFETIME (30 days).
     # permanent = False makes it a "browser session" cookie that disappears when the browser closes.
@@ -830,16 +858,7 @@ def login():
     # Success needs all three: a real account, the right password, and a status that may log in.
     if not (user and password_matches and user["status"] in LOGIN_STATUSES):
         # Record the failure, then show the one shared error message.
-        # The time comes from utc_now() (not the database's clock) so the lockout count above and this
-        # record always agree, and tests can move the clock.
-        # One transaction, so the new failure and the cleanup of old ones are saved together.
-        now_text = utc_now().strftime(UTC_FORMAT)
-        with db.transaction() as con:
-            con.execute(
-                "INSERT INTO failed_logins (email, ip, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (email, ip, now_text, now_text),
-            )
-            delete_old_records(con)
+        record_failed_login(email, ip)
         return render_login(LOGIN_ERROR, email, next_url, 401)
 
     # --- Logged in ---
@@ -1050,6 +1069,97 @@ def account():
         children=children,
         can_add_child=me["role"] == "parent" and active_child_count(me["id"]) < MAX_CHILDREN,
     )
+
+
+# ============================================================
+# Change password and "Log out everywhere else" (milestone 4 follow-up, Budom's decisions)
+#   /account/password      its own page: current password, then the new one twice
+#   /account/logout-others a button on Account that ends every other login without changing the password
+# Both add 1 to session_version, which ends every other browser's login on its next click.
+# ============================================================
+
+CURRENT_PASSWORD_MISSING_ERROR = "Enter the current password."
+CURRENT_PASSWORD_WRONG_ERROR = "The current password is incorrect."
+NEW_PASSWORD_SAME_ERROR = "The new password must be different from the current one."
+
+
+def end_other_logins(con, user_id):
+    """Add 1 to this account's session_version and keep THIS browser logged in. Runs inside a transaction.
+
+    Every other browser still carries the old number, so load_logged_in_user logs it out on its next click.
+    """
+    con.execute("UPDATE users SET session_version = session_version + 1 WHERE id = ?", (user_id,))
+    new_version = con.execute("SELECT session_version FROM users WHERE id = ?", (user_id,)).fetchone()[0]
+    # This browser gets the new number, so it is the one login that survives.
+    # session.permanent is left alone, so "Keep me signed in" carries on as it was.
+    session["session_version"] = new_version
+
+
+@app.route("/account/password", methods=["GET", "POST"])
+@login_required
+def change_password():
+    def show(errors, status=200, lock_error=None):
+        return render_template("change_password.html", errors=errors, lock_error=lock_error), status
+
+    if request.method == "GET":
+        return show({})
+
+    # The logged-in account's email (for the lockout count) and its current hash. Never sent to the page.
+    me = db.query("SELECT email, password_hash FROM users WHERE id = ?", (g.user["id"],), one=True)
+    ip = client_ip()
+
+    # Budom's decision: wrong current passwords count toward the login limits. Without this, someone who
+    # finds a logged-in laptop could guess the password here forever. Once locked, nothing is checked at all.
+    if login_is_locked(me["email"], ip):
+        return show({}, 429, LOCKOUT_ERROR)
+
+    current = request.form.get("current_password", "")
+    new = request.form.get("new_password", "")
+    confirm = request.form.get("confirm_password", "")
+    errors = {}
+
+    # The new password follows the same rules as sign-up (auth.password_problems).
+    problems = password_problems(new)
+    if problems:
+        errors["new_password"] = problems
+    if new != confirm:
+        errors["confirm_password"] = [PASSWORD_MISMATCH_ERROR]
+
+    # The current password. An empty box is a slip, not a guess, so it is not recorded.
+    # A huge one is never hashed (hashing is slow on purpose) and simply counts as wrong.
+    if not current:
+        errors["current_password"] = [CURRENT_PASSWORD_MISSING_ERROR]
+    elif len(current) > MAX_PASSWORD_LENGTH or not check_password_hash(me["password_hash"], current):
+        errors["current_password"] = [CURRENT_PASSWORD_WRONG_ERROR]
+        record_failed_login(me["email"], ip)
+    elif not problems and check_password_hash(me["password_hash"], new):
+        # Only checked once the current password is right, so this message never helps a guesser.
+        errors["new_password"] = [NEW_PASSWORD_SAME_ERROR]
+
+    if errors:
+        # 400: nothing changed. No password is ever sent back to the page.
+        return show(errors, 400)
+
+    # Hash first (slow on purpose), then save the new hash and end other logins together:
+    # if either write failed, neither would be saved.
+    new_hash = generate_password_hash(new)
+    with db.transaction() as con:
+        con.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, g.user["id"]))
+        end_other_logins(con, g.user["id"])
+
+    flash("Password changed. Every other browser has been logged out.")
+    return redirect(url_for("account"))
+
+
+# POST only (a button in a small form), for the same reason as logout: a link could be triggered by
+# another website. CSRFProtect checks its token.
+@app.route("/account/logout-others", methods=["POST"])
+@login_required
+def logout_others():
+    with db.transaction() as con:
+        end_other_logins(con, g.user["id"])
+    flash("Logged out of every other browser.")
+    return redirect(url_for("account"))
 
 
 # ============================================================

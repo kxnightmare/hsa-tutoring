@@ -75,4 +75,14 @@
             <p><a href="{{ url_for('add_child') }}">Add a child</a></p>
         {% endif %}
     {% endif %}
+
+    {# Everyone who can log in can change their password and end their other logins. #}
+    <h2>Sign-in and security</h2>
+    <p><a href="{{ url_for('change_password') }}">Change password</a></p>
+    {# A POST form with a CSRF token, like Log out, so another website cannot trigger it. #}
+    <form class="inline-form" method="post" action="{{ url_for('logout_others') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">Log out everywhere else</button>
+    </form>
+    <p class="muted">Logs out every other browser and device, without changing the password.</p>
 {% endblock %}

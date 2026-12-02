@@ -538,3 +538,8 @@ body {
     float: right;
     color: #a51c30;
 }
+
+/* A small form that holds a single button (like "Log out everywhere else" on Account). */
+.inline-form {
+    margin: 0.5rem 0 0.25rem;
+}

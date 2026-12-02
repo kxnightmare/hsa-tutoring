@@ -117,6 +117,12 @@ CREATE TABLE users (
         OR last_login IS strftime('%Y-%m-%dT%H:%M:%SZ', last_login)
     ),
 
+    -- session_version: a counter that ends old logins (milestone 4 follow-up).
+    -- Logging in copies this number into the login cookie, and every page compares the two.
+    -- Changing the password, or "Log out everywhere else", adds 1, so every older cookie stops working.
+    -- A whole number from 1 up. typeof() refuses text like '2', which would never equal the number 2.
+    session_version INTEGER NOT NULL DEFAULT 1 CHECK (typeof(session_version) = 'integer' AND session_version >= 1),
+
     -- Login rules for the whole row. A CHECK that compares two columns goes after all the columns.
     --   (email IS NULL) = (password_hash IS NULL)   an account has BOTH an email and a password, or NEITHER.
     --                                               Half a login (an email with no password) is never allowed.
@@ -158,6 +164,15 @@ END;
 
 -- The same idea for families: a parent linked to a child must stay a parent,
 -- and a child linked to a parent must stay a student. Otherwise the link would point at the wrong kind of account.
+-- session_version only ever goes up. Setting it back to an older number would bring old, possibly
+-- stolen, login cookies back to life.
+CREATE TRIGGER users_session_version_only_up
+BEFORE UPDATE OF session_version ON users
+FOR EACH ROW WHEN NEW.session_version < OLD.session_version
+BEGIN
+    SELECT RAISE(ABORT, 'session_version can only go up.');
+END;
+
 CREATE TRIGGER users_keep_family_roles
 BEFORE UPDATE OF role ON users
 FOR EACH ROW WHEN NEW.role IS NOT OLD.role AND (
