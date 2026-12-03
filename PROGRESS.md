@@ -455,3 +455,51 @@ Booking. Branch `milestone-5`, three steps, one commit each. Tests went from 835
 - Budom and I read this pull request line by line before merging, since it touches money (package hours).
 - Milestone 6 (Marcus): the student dashboard, with past and cancelled sessions and hours left per package.
 - Milestone 7 (Budom): the tutor view, including meeting links.
+
+## 2026-12-03 (Marcus, milestone 6 done)
+
+The student dashboard. Branch `milestone-6`, three steps, one commit each. Tests went from 949 to 1022, all passing.
+
+**What I did**
+1. The dashboard page: `/dashboard` sends a student to their own page and a parent to a child chooser, and `/students/<id>/dashboard` shows upcoming sessions with a Join button and hours left per package. Students and parents now land there after logging in.
+2. Past and cancelled sessions, the newest 20 of each.
+3. My tutors: every tutor the student has had a past or upcoming session with, with a Book again link.
+
+**Decisions**
+- Students and parents land on the dashboard after logging in (it used to be Find a tutor). A parent with one child skips the chooser, the same as booking. A parent with no children sees how to add or link one.
+- Join shows only for online sessions with a meeting link, from 15 minutes before the start until the end. Before that the page says when it opens, and the link is not even sent to the browser.
+- Packages show hours left of the total (admin corrections included), oldest first. Used-up packages go in a smaller list. Revoked packages are hidden.
+- Past and cancelled lists show the newest 20 each. Paging can come later.
+- Cancelled sessions say which side cancelled (the family, the tutor, HSA), never which person.
+- Missed sessions show in Past, labeled Missed. A session that ended but is not marked yet reads Ended, on the dashboard and on its own page.
+- The old `/students/<id>/sessions` address redirects to the dashboard (strangers still get 404).
+- My tutors leaves out tutors whose only sessions were cancelled, puts the most recent first, and shows Next session or Last session. A tutor who is no longer public keeps only the name, with "Not taking bookings right now" and no link.
+- My tutors sits between Upcoming and Past.
+
+**Concepts I learned**
+- Sending only what the page needs: the meeting link is removed before the page is drawn unless the Join window is open, so it cannot be found in the page source days ahead.
+- GROUP BY turns many sessions into one row per tutor, and MAX or MIN over a CASE picks the newest finished session or the soonest upcoming one (CASE gives NULL for the rest, and MAX and MIN skip NULL).
+- A Flask signal (`template_rendered`) lets a test see exactly what data a template was given, not just the finished page.
+- Two locks on one rule: a sabotage check cannot catch breaking one of them, because the other still holds. That is fine on purpose.
+
+**Bugs found along the way**
+- My own test expected "February 2030" for a purchase stored at midnight UTC on Feb 1, which is still Jan 31 in Boston. The page was right.
+- A session marked completed before its end time would have left a tutor with no last or next date and crashed My tutors. Completed and missed sessions now always count as the last session.
+- Sabotage checks found a test that could not fail (the meeting link removal), fixed with the template signal test.
+
+**Shared files changed (for the pull request)**
+- `templates/layout.html`: a Dashboard nav link for students and parents (addition only).
+- `static/styles.css`: additions only (Join button, package and tutor lists, session labels).
+- `templates/sessions.html` removed: the upcoming list now lives on the dashboard.
+- Old tests updated to my new decisions, none deleted: 6 checks in `tests/test_login.py` and `tests/test_signup.py` now expect landing on `/dashboard` instead of `/tutors`. The 4 upcoming-list tests in `tests/test_cancelling.py` check the same things at the dashboard address, and the two that check cancelled sessions are left out now read only the Upcoming section (the dashboard has a Cancelled section too). The cancel test now expects the redirect back to the dashboard.
+
+**Known gaps (later)**
+- Sessions are only marked completed or missed straight in the database until tutors can mark them (milestone 7).
+- The Join button needs tutors to add meeting links (milestone 7).
+- No paging past the newest 20 sessions.
+- The 15-minute Free Consultation package shows on the dashboard but cannot be booked on the site yet.
+- No "buy more hours" link until the Shopify work.
+
+**Next**
+- Budom and I read this pull request before merging.
+- Milestone 7 (Budom): the tutor view, including meeting links and marking sessions.
