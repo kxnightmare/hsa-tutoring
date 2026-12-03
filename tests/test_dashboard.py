@@ -168,10 +168,10 @@ class TestDashboardAddress(DashboardTestCase):
         response = self.browser("paula@example.edu").get("/dashboard")
         self.assertEqual(response.headers["Location"], "/students/5/dashboard")
 
-    def test_tutors_and_admins_go_home(self):
-        for email in ["ada@example.edu", "admin@example.edu"]:
-            with self.subTest(email=email):
-                self.assertEqual(self.browser(email).get("/dashboard").headers["Location"], "/")
+    def test_tutors_go_to_their_schedule_and_admins_go_home(self):
+        # Tutors have their own page since milestone 7.
+        self.assertEqual(self.browser("ada@example.edu").get("/dashboard").headers["Location"], "/tutor")
+        self.assertEqual(self.browser("admin@example.edu").get("/dashboard").headers["Location"], "/")
 
     def test_logged_out_visitors_are_sent_to_log_in(self):
         response = app.test_client().get("/dashboard")

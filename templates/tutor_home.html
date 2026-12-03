@@ -1,0 +1,46 @@
+{#
+  tutor_home.html: the logged-in tutor's own page (milestone 7).
+  Receives: profile_status ('public', 'hidden', 'pending', or 'rejected') and
+            upcoming (each with id, start_at, minutes, type, location, has_link, student_first, student_last).
+  Only the tutor's own sessions ever reach this page (see tutor_home in app.py).
+#}
+{% extends "layout.html" %}
+
+{% block title %}My schedule | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>My schedule</h1>
+
+    {# One line on whether families can find this profile. #}
+    <p class="muted">
+        {% if profile_status == "public" %}
+            Profile: public in the tutor directory.
+        {% elif profile_status == "hidden" %}
+            Profile: approved, but hidden from the tutor directory.
+        {% elif profile_status == "rejected" %}
+            Profile: not approved. Contact HSA with questions.
+        {% else %}
+            Profile: waiting for HSA approval.
+        {% endif %}
+    </p>
+
+    <h2 id="upcoming">Upcoming sessions</h2>
+    {% if upcoming %}
+        <ul class="session-list">
+            {% for item in upcoming %}
+                <li>
+                    {{ item.start_at | boston_time }}
+                    with {{ item.student_first }} {{ item.student_last }}
+                    <span class="muted">· {{ item.minutes | minutes_label }}</span>
+                    {% if item.type == "online" %}
+                        <span class="muted">· Online, {% if item.has_link %}link added{% else %}no link yet{% endif %}</span>
+                    {% else %}
+                        <span class="muted">· In person: {{ item.location }}</span>
+                    {% endif %}
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>No upcoming sessions.</p>
+    {% endif %}
+{% endblock %}

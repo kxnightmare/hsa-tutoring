@@ -802,10 +802,12 @@ def start_logged_in_session(user_id, remember):
 def landing_page(user):
     """Where someone goes right after logging in, when no safe "next" page was given."""
     # Students and parents land on the dashboard (Marcus's decision, milestone 6). /dashboard sends a student
-    # to their own page and a parent to the child chooser. Tutors and admins go home until their own
-    # pages exist (milestones 7 and 8).
+    # to their own page and a parent to the child chooser. Tutors land on their own schedule (Budom's decision,
+    # milestone 7). Admins go home until the admin pages exist (milestone 8).
     if user["role"] in ("student", "parent"):
         return url_for("my_dashboard")
+    if user["role"] == "tutor":
+        return url_for("tutor_home")
     return url_for("index")
 
 
@@ -2684,8 +2686,11 @@ def my_dashboard():
         # Zero or several children: a short list (zero shows how to add or link a child).
         return render_template("choose_dashboard.html", children=children)
 
-    # Tutors and admins have no student dashboard of their own. Admins open a student's dashboard by its
-    # address (a student picker comes with the admin pages in milestone 8); tutors get their own view in milestone 7.
+    # Tutors have their own schedule page instead (milestone 7).
+    if role == "tutor":
+        return redirect(url_for("tutor_home"))
+    # Admins have no student dashboard of their own. They open a student's dashboard by its address
+    # (a student picker comes with the admin pages in milestone 8).
     return redirect(url_for("index"))
 
 
@@ -2806,4 +2811,53 @@ def student_dashboard(student_id):
         "dashboard.html", student=student, upcoming=upcoming, with_hours=with_hours, used_up=used_up,
         join_opens_minutes=JOIN_OPENS_MINUTES, past=past, cancelled=cancelled, past_labels=PAST_LABELS,
         cancelled_by_labels=CANCELLED_BY_LABELS, history_limit=DASHBOARD_HISTORY_LIMIT, my_tutors=my_tutors,
+    )
+
+
+# ============================================================
+# Tutor view (milestone 7, Budom's decisions)
+#   /tutor    the logged-in tutor's upcoming sessions and profile status
+# Tutors only ever see their OWN sessions and slots: every query here is limited to tutor_id = the logged-in
+# tutor, and any page about one session or slot checks it belongs to them (404 otherwise), so changing a
+# number in the address never shows another tutor's data.
+# ============================================================
+
+# The profile status line at the top of the tutor's page, in plain words.
+def tutor_profile_status(profile):
+    """'public', 'hidden', or 'pending' (or 'rejected'), from the tutor's own profile row."""
+    if profile["approval_status"] != "approved":
+        return profile["approval_status"]
+    return "public" if profile["searchable"] else "hidden"
+
+
+@app.route("/tutor")
+@role_required("tutor")
+def tutor_home():
+    tutor_id = g.user["id"]
+
+    # The tutor's own profile settings, only the two columns the status line needs.
+    profile = db.query(
+        "SELECT approval_status, searchable FROM tutor_profiles WHERE user_id = ?", (tutor_id,), one=True
+    )
+
+    # Upcoming: this tutor's sessions that are not cancelled and not finished yet, soonest first. A running
+    # session stays until it ends. Student names only (Budom's decision): no emails or phone numbers, since many
+    # students are minors and messaging comes in milestone 9.
+    upcoming = db.query(
+        """
+        SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.type, sessions.location,
+               sessions.meeting_link IS NOT NULL AS has_link,
+               students.first_name AS student_first, students.last_name AS student_last
+        FROM sessions
+        JOIN users AS students ON students.id = sessions.student_id
+        WHERE sessions.tutor_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
+        ORDER BY sessions.start_at, sessions.id
+        """,
+        (tutor_id, utc_now().strftime(UTC_FORMAT)),
+    )
+
+    return render_template(
+        "tutor_home.html",
+        profile_status=tutor_profile_status(profile) if profile else "pending",
+        upcoming=upcoming,
     )
