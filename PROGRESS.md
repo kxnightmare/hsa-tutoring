@@ -565,3 +565,21 @@ Milestone 7 was mine (Budom): the tutor view. I drove and made the design calls.
 **Next**
 - Marcus and I read the pull request before merging.
 - Milestone 8 (mine): the admin view, including fixing wrong marks and the tutor no-show case.
+
+---
+
+## 2026-12-03 (Marcus, milestone 9 started)
+
+**Who owns it**
+- Milestone 9 (messaging) is mine. The split table says "whoever is free first", and my milestones 3, 5, and 6 are done while Budom works on milestone 8.
+- Milestone 10 gets split into owned pieces once 8 and 9 are merged.
+
+**Decisions**
+- A student and a tutor can only message each other after at least one booking, so strangers cannot message students (many are minors). Any booking counts, even a cancelled one, since that is when a family most needs to reschedule.
+- One thread per student and tutor. Parents read and write in their child's threads while their link is active.
+- Messages are a permanent record: never edited or deleted.
+
+**Plan**
+1. Database tables and rules (`conversations`, `messages`).
+2. A Messages inbox and a conversation page with a send form.
+3. Unread counts in the nav, and Message links from the dashboard and the tutor schedule.

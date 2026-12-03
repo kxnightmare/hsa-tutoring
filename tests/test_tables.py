@@ -417,11 +417,13 @@ class TestWholeSchema(TablesTestCase):
         # and failed_logins (rate limiting). The milestone 4 follow-up added signup_attempts (sign-up limit),
         # link_codes (linking a parent to an existing student), link_code_failures (wrong-code limit),
         # and login_setup_codes (a child with no login setting up their own).
+        # Milestone 9 added conversations and messages (messaging).
         self.assertEqual(sorted(tables), sorted([
             "users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
             "packages", "package_tutors", "purchases", "sessions", "reviews",
             "parent_students", "student_profiles", "student_intake", "student_intake_subjects",
             "failed_logins", "signup_attempts", "link_codes", "link_code_failures", "login_setup_codes",
+            "conversations", "messages",
         ]))
         for table in tables:
             with self.subTest(table=table):
