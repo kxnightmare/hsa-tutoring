@@ -15,6 +15,25 @@ from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
 
+# Names of AI tools. Each word is built from two halves so this file does not trip the pre-commit scan.
+AI_TOOL_WORDS = ["cla" + "ude", "anthro" + "pic", "chat" + "gpt", "co" + "pilot"]
+
+# Attribution lines that credit a tool as an author. Banned in every file, with no exceptions.
+ATTRIBUTION_WORDS = ["co-authored" + "-by", "generated" + " with"]
+
+# The one file allowed to name AI tools: CS50 requires an honest AI disclosure section in DESIGN.md.
+# Only the top-level file with this exact name counts, matching the same rule in the pre-commit hook.
+AI_DISCLOSURE_FILE = "DESIGN.md"
+
+
+def banned_doc_words(name):
+    """Return the words a tracked file with this name must not contain."""
+    # The disclosure file may name tools, but it still may not carry attribution lines.
+    if name == AI_DISCLOSURE_FILE:
+        return list(ATTRIBUTION_WORDS)
+    # Every other file bans both lists.
+    return AI_TOOL_WORDS + ATTRIBUTION_WORDS
+
 
 def tracked_files():
     """Return the list of files git is tracking, plus anything staged for the next commit."""
@@ -78,12 +97,30 @@ class TestDocsFollowTheWritingRules(unittest.TestCase):
                 self.assertNotIn("\u2014", text)
 
     def test_no_tool_attribution_in_docs(self):
-        # Same banned words as the commit hooks, split into halves for the same reason as above.
-        banned = ["cla" + "ude", "anthro" + "pic", "chat" + "gpt", "co" + "pilot", "co-authored" + "-by", "generated" + " with"]
+        # Every tracked Markdown file is checked against the words banned for that file name.
         for name, text in self.markdown_files():
-            for word in banned:
+            for word in banned_doc_words(name):
                 with self.subTest(file=name, word=word):
                     self.assertNotIn(word, text.lower())
+
+    def test_design_doc_may_name_ai_tools(self):
+        # CS50 requires an AI disclosure section in DESIGN.md, so tool names are allowed there.
+        for word in AI_TOOL_WORDS:
+            with self.subTest(word=word):
+                self.assertNotIn(word, banned_doc_words("DESIGN.md"))
+
+    def test_design_doc_still_blocks_attribution_lines(self):
+        # The exception covers naming tools only. Attribution lines (ATTRIBUTION_WORDS) stay banned.
+        for word in ATTRIBUTION_WORDS:
+            with self.subTest(word=word):
+                self.assertIn(word, banned_doc_words("DESIGN.md"))
+
+    def test_exception_covers_only_the_top_level_design_doc(self):
+        # Every other file, including a DESIGN.md inside a folder or a differently named file, keeps the full ban.
+        for name in ["README.md", "PROGRESS.md", "docs/DESIGN.md", "design.md", "DESIGN.md.bak"]:
+            for word in AI_TOOL_WORDS + ATTRIBUTION_WORDS:
+                with self.subTest(file=name, word=word):
+                    self.assertIn(word, banned_doc_words(name))
 
     def test_progress_log_entries_are_dated(self):
         # Every PROGRESS.md entry heading starts with a date, so the log stays in order and easy to follow.
