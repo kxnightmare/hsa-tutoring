@@ -2478,8 +2478,8 @@ def session_detail(student_id, session_id):
         abort(404)
     booked = db.query(
         f"""
-        SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.type, sessions.location, sessions.meeting_link,
-               sessions.status, {PUBLIC_NAME_SQL} AS tutor_name, sessions.tutor_id,
+        SELECT sessions.id, sessions.start_at, sessions.end_at, sessions.minutes, sessions.type, sessions.location,
+               sessions.meeting_link, sessions.status, {PUBLIC_NAME_SQL} AS tutor_name, sessions.tutor_id,
                packages.name AS package_name,
                purchases.minutes_purchased + purchases.minutes_adjusted - purchases.minutes_used AS minutes_left,
                booker.first_name AS booked_by_first, booker.last_name AS booked_by_last,
@@ -2498,8 +2498,13 @@ def session_detail(student_id, session_id):
     )
     if booked is None:
         abort(404)
+    # The status in words. A session stored as 'upcoming' that has already ended reads "Ended" (the same label
+    # as the dashboard's Past list), so the page never calls a finished session upcoming.
+    status_label = booked["status"].capitalize()
+    if booked["status"] == "upcoming" and booked["end_at"] <= utc_now().strftime(UTC_FORMAT):
+        status_label = PAST_LABELS["upcoming"]
     return render_template(
-        "session.html", session_row=booked, student_id=student_id,
+        "session.html", session_row=booked, student_id=student_id, status_label=status_label,
         can_cancel=cancel_allowed(booked), too_late=booked["status"] == "upcoming" and not cancel_allowed(booked),
         too_late_message=CANCEL_TOO_LATE_ERROR,
     )
@@ -2607,6 +2612,18 @@ def cancel_session(student_id, session_id):
 # The Join button appears this many minutes before a session starts and stays until the session ends.
 JOIN_OPENS_MINUTES = 15
 
+# How many past sessions, and how many cancelled ones, the dashboard shows (Marcus's decision: the last 20, newest
+# first; paging can come later).
+DASHBOARD_HISTORY_LIMIT = 20
+
+# The label shown for each finished session. A session that ended but is still stored as 'upcoming' has not been
+# marked yet (tutors mark sessions in milestone 7), so it reads "Ended" instead of claiming it was completed.
+PAST_LABELS = {"completed": "Completed", "missed": "Missed", "upcoming": "Ended"}
+
+# Who cancelled, in family-friendly words (Marcus's decision: the side, never which person).
+# A parent's cancellation is stored as 'student' (the family side).
+CANCELLED_BY_LABELS = {"student": "the family", "tutor": "the tutor", "admin": "HSA"}
+
 
 def join_state(session_row, now):
     """What the dashboard shows in place of a Join button for one upcoming session.
@@ -2709,6 +2726,36 @@ def student_dashboard(student_id):
             item["meeting_link"] = None
         upcoming.append(item)
 
+    # Past: completed, missed, or ended but not marked yet, newest first. "end_at <= now" keeps a session that is
+    # still running in Upcoming instead. Cancelled sessions have their own list below.
+    past = db.query(
+        f"""
+        SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.status, {PUBLIC_NAME_SQL} AS tutor_name
+        FROM sessions
+        JOIN users ON users.id = sessions.tutor_id
+        JOIN tutor_profiles ON tutor_profiles.user_id = sessions.tutor_id
+        WHERE sessions.student_id = ? AND sessions.status IN ('completed', 'missed', 'upcoming') AND sessions.end_at <= ?
+        ORDER BY sessions.start_at DESC, sessions.id DESC
+        LIMIT ?
+        """,
+        (student_id, now.strftime(UTC_FORMAT), DASHBOARD_HISTORY_LIMIT),
+    )
+
+    # Cancelled: newest session time first. Only the side that cancelled is selected (cancelled_by), never
+    # cancelled_by_user, so the page cannot show which parent or person it was.
+    cancelled = db.query(
+        f"""
+        SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.cancelled_by, {PUBLIC_NAME_SQL} AS tutor_name
+        FROM sessions
+        JOIN users ON users.id = sessions.tutor_id
+        JOIN tutor_profiles ON tutor_profiles.user_id = sessions.tutor_id
+        WHERE sessions.student_id = ? AND sessions.status = 'cancelled'
+        ORDER BY sessions.start_at DESC, sessions.id DESC
+        LIMIT ?
+        """,
+        (student_id, DASHBOARD_HISTORY_LIMIT),
+    )
+
     # Packages: active purchases only (Marcus's decision: revoked packages stay hidden). The total counts admin
     # corrections, so "hours left of total" always adds up. Oldest first, the same order booking picks from.
     packages = db.query(
@@ -2730,5 +2777,6 @@ def student_dashboard(student_id):
 
     return render_template(
         "dashboard.html", student=student, upcoming=upcoming, with_hours=with_hours, used_up=used_up,
-        join_opens_minutes=JOIN_OPENS_MINUTES,
+        join_opens_minutes=JOIN_OPENS_MINUTES, past=past, cancelled=cancelled, past_labels=PAST_LABELS,
+        cancelled_by_labels=CANCELLED_BY_LABELS, history_limit=DASHBOARD_HISTORY_LIMIT,
     )

@@ -1,7 +1,7 @@
 {#
   session.html: one session's details (milestone 5). Also the confirmation page right after booking.
   Receives: session_row (the session with tutor_name, package_name, minutes_left, who booked it, and the student),
-  student_id, can_cancel (show the Cancel link), too_late (upcoming but inside the cutoff), and too_late_message. Called session_row because "session" already means the login cookie in templates.
+  student_id, status_label (the status in words), can_cancel (show the Cancel link), too_late (upcoming but inside the cutoff), and too_late_message. Called session_row because "session" already means the login cookie in templates.
 #}
 {% extends "layout.html" %}
 
@@ -28,7 +28,7 @@
         <dt>Package</dt>
         <dd>{{ session_row.package_name }} ({{ session_row.minutes_left | minutes_label }} left)</dd>
         <dt>Status</dt>
-        <dd>{{ session_row.status | capitalize }}</dd>
+        <dd>{{ status_label }}</dd>
         <dt>Booked by</dt>
         <dd>{{ session_row.booked_by_first }} {{ session_row.booked_by_last }}</dd>
     </dl>

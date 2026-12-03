@@ -617,3 +617,15 @@ body {
     font-weight: 600;
     margin-left: 0.5rem;
 }
+
+/* Past session labels: Completed, Ended, Missed. */
+.session-status {
+    margin-left: 0.5rem;
+    font-size: 0.9em;
+}
+
+/* Missed sessions stand out in HSA crimson. */
+.session-missed {
+    color: #a51c30;
+    font-weight: 600;
+}

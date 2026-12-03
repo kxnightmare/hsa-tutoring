@@ -27,7 +27,7 @@ from flask import template_rendered
 from test_booking import NOW, BookingTestCase, at
 from test_login import FAST_HASH
 
-from app import JOIN_OPENS_MINUTES, app, join_state
+from app import DASHBOARD_HISTORY_LIMIT, JOIN_OPENS_MINUTES, app, join_state
 
 UTC = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -56,6 +56,13 @@ class DashboardTestCase(BookingTestCase):
     def session_links(self, html, student_id=1):
         """The session ids the page links to, in page order."""
         return re.findall(rf'href="/students/{student_id}/sessions/(\d+)"', html)
+
+
+def dashboard_section(html, name):
+    """Just one section of the dashboard, from its <h2 id="..."> up to the next <h2>."""
+    start = html.index(f'<h2 id="{name}">')
+    end = html.find("<h2", start + 1)
+    return html[start:] if end == -1 else html[start:end]
 
 
 def start_of(slot_text):
@@ -192,7 +199,7 @@ class TestUpcomingSessions(DashboardTestCase):
         done = self.booked(slot="S2")
         self.run_sql("UPDATE sessions SET status = 'completed' WHERE id = ?", (done,))
         self.booked("paula@example.edu", 5, "EDGE", purchase_id="3")  # Maya's
-        self.assertEqual(self.session_links(self.dashboard()), [str(kept)])
+        self.assertEqual(self.session_links(dashboard_section(self.dashboard(), "upcoming")), [str(kept)])
 
     def test_a_session_stays_until_it_ends_then_leaves(self):
         session_id = self.booked()
@@ -292,6 +299,123 @@ class TestJoinButton(DashboardTestCase):
         self.set_link(maya, "https://meet.example.edu/maya")
         html = self.dashboard(when=start_of(at(days=3, hours=8)))
         self.assertNotIn("maya", html.lower())
+
+
+class TestHistory(DashboardTestCase):
+    """Past and cancelled sessions (milestone 6, step 2)."""
+
+    def add_session(self, start, status="completed", student_id=1, purchase_id=1, minutes=60):
+        """Add a session straight to the database, `start` given as UTC text. Returns its id.
+        Sessions before NOW are added as completed or missed, which the open-slot rule does not check."""
+        self.run_sql(
+            "INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type, status) "
+            "VALUES (8, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+' || ? || ' minutes'), 'online', ?)",
+            (student_id, purchase_id, student_id, start, minutes, start, minutes, status),
+        )
+        return self.db_value("SELECT max(id) FROM sessions")
+
+    def cancel_as(self, session_id, side, user_id):
+        """Mark a session cancelled straight in the database, by one side and account."""
+        self.run_sql(
+            "UPDATE sessions SET status = 'cancelled', cancelled_by = ?, cancelled_by_user = ?, cancelled_at = ? WHERE id = ?",
+            (side, user_id, at(), session_id),
+        )
+
+    def test_the_limit_is_20(self):
+        self.assertEqual(DASHBOARD_HISTORY_LIMIT, 20)  # Marcus's decision, written as 20 on purpose
+
+    def test_past_sessions_newest_first_with_labels(self):
+        older = self.add_session(at(days=-9), "completed")
+        newer = self.add_session(at(days=-2), "missed")
+        past = dashboard_section(self.dashboard(), "past")
+        self.assertEqual(self.session_links(past), [str(newer), str(older)])
+        self.assertIn("Completed", past)
+        self.assertIn('class="session-status session-missed">Missed<', past)
+
+    def test_a_finished_session_not_marked_yet_reads_ended(self):
+        session_id = self.booked()
+        after = start_of(at(days=2, hours=9))  # the exact end
+        html = self.dashboard(when=after)
+        self.assertEqual(self.session_links(dashboard_section(html, "past")), [str(session_id)])
+        self.assertIn(">Ended<", dashboard_section(html, "past"))
+        self.assertEqual(self.session_links(dashboard_section(html, "upcoming")), [])
+        # Its own page says Ended too, not Upcoming.
+        with patch("app.utc_now", return_value=after):
+            page = self.browser("sam@example.edu").get(f"/students/1/sessions/{session_id}").get_data(as_text=True)
+        self.assertIn("<dd>Ended</dd>", page)
+        self.assertNotIn("<dd>Upcoming</dd>", page)
+
+    def test_a_running_session_is_upcoming_not_past(self):
+        session_id = self.booked()
+        html = self.dashboard(when=start_of(at(days=2, hours=8)) + timedelta(minutes=59, seconds=59))
+        self.assertEqual(self.session_links(dashboard_section(html, "upcoming")), [str(session_id)])
+        self.assertEqual(self.session_links(dashboard_section(html, "past")), [])
+
+    def test_the_session_page_still_says_upcoming_before_the_end(self):
+        session_id = self.booked()
+        page = self.browser("sam@example.edu").get(f"/students/1/sessions/{session_id}").get_data(as_text=True)
+        self.assertIn("<dd>Upcoming</dd>", page)
+
+    def test_cancelled_sessions_are_not_past_and_past_are_not_cancelled(self):
+        done = self.add_session(at(days=-3), "completed")
+        gone = self.add_session(at(days=-4), "completed")
+        self.cancel_as(gone, "admin", 6)
+        html = self.dashboard()
+        self.assertEqual(self.session_links(dashboard_section(html, "past")), [str(done)])
+        self.assertEqual(self.session_links(dashboard_section(html, "cancelled")), [str(gone)])
+
+    def test_who_cancelled_shows_the_side_not_the_person(self):
+        family = self.booked(slot="S1")
+        tutor = self.booked(slot="S7")
+        hsa = self.add_session(at(days=-5), "completed")
+        # Rob (Sam's parent) cancels from his own login.
+        client = self.browser("rob@example.edu")
+        client.post(f"/students/1/sessions/{family}/cancel", data={"csrf_token": self.page_token(client, "/account")})
+        self.cancel_as(tutor, "tutor", 8)
+        self.cancel_as(hsa, "admin", 6)
+        cancelled = dashboard_section(self.dashboard(), "cancelled")
+        self.assertEqual(self.session_links(cancelled), [str(tutor), str(family), str(hsa)])
+        self.assertIn("Cancelled by the family", cancelled)
+        self.assertIn("Cancelled by the tutor", cancelled)
+        self.assertIn("Cancelled by HSA", cancelled)
+        # Never which person: not Rob, not Dana the admin.
+        for name in ["Rob", "Dana"]:
+            with self.subTest(name=name):
+                self.assertNotIn(name, cancelled)
+
+    def test_only_this_students_history(self):
+        self.add_session(at(days=-3), "completed", student_id=5, purchase_id=3)  # Maya's
+        maya_gone = self.add_session(at(days=-4), "completed", student_id=5, purchase_id=3)
+        self.cancel_as(maya_gone, "admin", 6)
+        html = self.dashboard()
+        self.assertIn("No past sessions yet.", html)
+        self.assertIn("No cancelled sessions.", html)
+        self.assertNotIn("/students/5/", html)
+
+    def test_only_the_newest_20_past_sessions(self):
+        ids = [self.add_session(at(days=-day), minutes=15) for day in range(1, 22)]  # 21 sessions, newest first
+        past = dashboard_section(self.dashboard(), "past")
+        self.assertEqual(self.session_links(past), [str(i) for i in ids[:20]])
+        self.assertIn("Showing the last 20.", past)
+
+    def test_19_past_sessions_show_no_limit_note(self):
+        for day in range(1, 20):
+            self.add_session(at(days=-day), minutes=15)
+        self.assertNotIn("Showing the last", dashboard_section(self.dashboard(), "past"))
+
+    def test_only_the_newest_20_cancelled_sessions(self):
+        ids = [self.add_session(at(days=-day), minutes=15) for day in range(1, 22)]
+        for session_id in ids:
+            self.cancel_as(session_id, "admin", 6)
+        cancelled = dashboard_section(self.dashboard(), "cancelled")
+        self.assertEqual(self.session_links(cancelled), [str(i) for i in ids[:20]])
+        self.assertIn("Showing the last 20.", cancelled)
+
+    def test_past_and_cancelled_link_to_their_own_pages(self):
+        done = self.add_session(at(days=-3))
+        for email in ["sam@example.edu", "rob@example.edu"]:
+            with self.subTest(email=email):
+                self.assertEqual(self.browser(email).get(f"/students/1/sessions/{done}").status_code, 200)
 
 
 class TestJoinState(unittest.TestCase):

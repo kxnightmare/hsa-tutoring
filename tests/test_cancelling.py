@@ -23,6 +23,9 @@ from unittest.mock import patch
 # EDGE (12 hours ahead). NOW is frozen. Purchases: [1] Sam 600 min, [3] Maya 600 min.
 from test_booking import NOW, BookingTestCase, at, escaped
 
+# dashboard_section reads one section of the dashboard (milestone 6).
+from test_dashboard import dashboard_section
+
 from app import CANCEL_CUTOFF_HOURS, CANCEL_NOT_UPCOMING_ERROR, CANCEL_TOO_LATE_ERROR, app
 
 
@@ -81,6 +84,9 @@ class TestSessionsList(CancelTestCase):
         self.cancel(self.browser("sam@example.edu"), cancelled)
         self.booked("paula@example.edu", 5, "S2", purchase_id="3")  # Maya's
         html = self.browser("sam@example.edu").get("/students/1/dashboard").get_data(as_text=True)
+        # The dashboard also lists cancelled sessions in their own section (milestone 6), so only the
+        # Upcoming section is read here.
+        html = dashboard_section(html, "upcoming")
         self.assertEqual(re.findall(r'href="/students/1/sessions/(\d+)"', html), [str(kept)])
         # Once the session has ended, it leaves the list too.
         with patch("app.utc_now", return_value=NOW + timedelta(days=3)):
