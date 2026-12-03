@@ -2756,6 +2756,33 @@ def student_dashboard(student_id):
         (student_id, DASHBOARD_HISTORY_LIMIT),
     )
 
+    # My tutors (Marcus's decisions): every tutor this student has a past or upcoming session with. Tutors whose
+    # only sessions were cancelled are left out. One row per tutor (GROUP BY), the most recent session first.
+    #   last_at   the newest session that has ended or is marked completed or missed (NULL if none). Counting
+    #             marked sessions even before their end time means every tutor here has a last_at or a next_at,
+    #             so the page always has a date to show.
+    #   next_at   the soonest session still to come or running (NULL if none)
+    #   bookable  1 when the tutor passes the same public rules as the directory and profile page
+    #             (PUBLIC_TUTOR_CONDITIONS), so "Book again" only links to a profile that will open.
+    bookable_sql = " AND ".join(PUBLIC_TUTOR_CONDITIONS)
+    my_tutors = db.query(
+        f"""
+        SELECT sessions.tutor_id, {PUBLIC_NAME_SQL} AS tutor_name, tutor_profiles.headline,
+               MAX(CASE WHEN sessions.end_at <= ? OR sessions.status IN ('completed', 'missed')
+                        THEN sessions.start_at END) AS last_at,
+               MIN(CASE WHEN sessions.status = 'upcoming' AND sessions.end_at > ? THEN sessions.start_at END) AS next_at,
+               ({bookable_sql}) AS bookable
+        FROM sessions
+        JOIN users ON users.id = sessions.tutor_id
+        JOIN tutor_profiles ON tutor_profiles.user_id = sessions.tutor_id
+        WHERE sessions.student_id = ? AND sessions.status <> 'cancelled'
+        GROUP BY sessions.tutor_id
+        ORDER BY MAX(sessions.start_at) DESC, sessions.tutor_id
+        LIMIT ?
+        """,
+        (now.strftime(UTC_FORMAT), now.strftime(UTC_FORMAT), student_id, DASHBOARD_HISTORY_LIMIT),
+    )
+
     # Packages: active purchases only (Marcus's decision: revoked packages stay hidden). The total counts admin
     # corrections, so "hours left of total" always adds up. Oldest first, the same order booking picks from.
     packages = db.query(
@@ -2778,5 +2805,5 @@ def student_dashboard(student_id):
     return render_template(
         "dashboard.html", student=student, upcoming=upcoming, with_hours=with_hours, used_up=used_up,
         join_opens_minutes=JOIN_OPENS_MINUTES, past=past, cancelled=cancelled, past_labels=PAST_LABELS,
-        cancelled_by_labels=CANCELLED_BY_LABELS, history_limit=DASHBOARD_HISTORY_LIMIT,
+        cancelled_by_labels=CANCELLED_BY_LABELS, history_limit=DASHBOARD_HISTORY_LIMIT, my_tutors=my_tutors,
     )

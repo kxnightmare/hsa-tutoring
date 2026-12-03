@@ -5,7 +5,8 @@
             with_hours and used_up (packages, each with name, purchased_at, minutes_total, minutes_left),
             join_opens_minutes (how early the Join button appears),
             past and cancelled (the newest history_limit of each, with tutor_name, start_at, minutes, and status or
-            cancelled_by), past_labels and cancelled_by_labels (the words shown for each status and side).
+            cancelled_by), past_labels and cancelled_by_labels (the words shown for each status and side),
+            my_tutors (each with tutor_id, tutor_name, headline, last_at, next_at, bookable).
   meeting_link is only filled in when join is "open" (see join_state in app.py).
 #}
 {% extends "layout.html" %}
@@ -44,6 +45,33 @@
         </ul>
     {% else %}
         <p>No upcoming sessions. <a href="{{ url_for('tutors') }}">Find a tutor</a></p>
+    {% endif %}
+
+    {# id="my-tutors" marks where this section starts, so the page can link to it and tests can find it. #}
+    <h2 id="my-tutors">My tutors</h2>
+    {% if my_tutors %}
+        <ul class="tutor-list">
+            {% for tutor in my_tutors %}
+                <li>
+                    <span class="tutor-list-name">{{ tutor.tutor_name }}</span>
+                    {# A tutor who is no longer public keeps only the name: the headline and link stay hidden. #}
+                    {% if tutor.bookable %}
+                        {% if tutor.headline %}<span class="muted">· {{ tutor.headline }}</span>{% endif %}
+                    {% endif %}
+                    <br>
+                    <span class="muted">
+                        {% if tutor.next_at %}Next session: {{ tutor.next_at | boston_time }}{% else %}Last session: {{ tutor.last_at | boston_time }}{% endif %}
+                    </span>
+                    {% if tutor.bookable %}
+                        <a class="child-action" href="{{ url_for('tutor_profile', tutor_id=tutor.tutor_id) }}">Book again</a>
+                    {% else %}
+                        <span class="muted">· Not taking bookings right now</span>
+                    {% endif %}
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">Tutors show up here after a first session.</p>
     {% endif %}
 
     {# id="past" marks where this section starts, so the page can link to it and tests can find it. #}

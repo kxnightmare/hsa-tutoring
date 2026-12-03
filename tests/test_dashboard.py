@@ -28,6 +28,7 @@ from test_booking import NOW, BookingTestCase, at
 from test_login import FAST_HASH
 
 from app import DASHBOARD_HISTORY_LIMIT, JOIN_OPENS_MINUTES, app, join_state
+from app import boston_time as boston
 
 UTC = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -52,6 +53,23 @@ class DashboardTestCase(BookingTestCase):
 
     def set_link(self, session_id, link=LINK):
         self.run_sql("UPDATE sessions SET meeting_link = ? WHERE id = ?", (link, session_id))
+
+    def add_session(self, start, status="completed", student_id=1, purchase_id=1, minutes=60, tutor_id=8):
+        """Add a session straight to the database, `start` given as UTC text. Returns its id.
+        Sessions before NOW are added as completed or missed, which the open-slot rule does not check."""
+        self.run_sql(
+            "INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type, status) "
+            "VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+' || ? || ' minutes'), 'online', ?)",
+            (tutor_id, student_id, purchase_id, student_id, start, minutes, start, minutes, status),
+        )
+        return self.db_value("SELECT max(id) FROM sessions")
+
+    def cancel_as(self, session_id, side, user_id):
+        """Mark a session cancelled straight in the database, by one side and account."""
+        self.run_sql(
+            "UPDATE sessions SET status = 'cancelled', cancelled_by = ?, cancelled_by_user = ?, cancelled_at = ? WHERE id = ?",
+            (side, user_id, at(), session_id),
+        )
 
     def session_links(self, html, student_id=1):
         """The session ids the page links to, in page order."""
@@ -304,23 +322,6 @@ class TestJoinButton(DashboardTestCase):
 class TestHistory(DashboardTestCase):
     """Past and cancelled sessions (milestone 6, step 2)."""
 
-    def add_session(self, start, status="completed", student_id=1, purchase_id=1, minutes=60):
-        """Add a session straight to the database, `start` given as UTC text. Returns its id.
-        Sessions before NOW are added as completed or missed, which the open-slot rule does not check."""
-        self.run_sql(
-            "INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type, status) "
-            "VALUES (8, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+' || ? || ' minutes'), 'online', ?)",
-            (student_id, purchase_id, student_id, start, minutes, start, minutes, status),
-        )
-        return self.db_value("SELECT max(id) FROM sessions")
-
-    def cancel_as(self, session_id, side, user_id):
-        """Mark a session cancelled straight in the database, by one side and account."""
-        self.run_sql(
-            "UPDATE sessions SET status = 'cancelled', cancelled_by = ?, cancelled_by_user = ?, cancelled_at = ? WHERE id = ?",
-            (side, user_id, at(), session_id),
-        )
-
     def test_the_limit_is_20(self):
         self.assertEqual(DASHBOARD_HISTORY_LIMIT, 20)  # Marcus's decision, written as 20 on purpose
 
@@ -416,6 +417,139 @@ class TestHistory(DashboardTestCase):
         for email in ["sam@example.edu", "rob@example.edu"]:
             with self.subTest(email=email):
                 self.assertEqual(self.browser(email).get(f"/students/1/sessions/{done}").status_code, 200)
+
+
+class TestMyTutors(DashboardTestCase):
+    """My tutors (milestone 6, step 3). Ben [9] is approved but hidden; package 1 is assigned to him too here,
+    so Sam can have sessions with both tutors."""
+
+    def setUp(self):
+        super().setUp()
+        self.run_sql("INSERT INTO package_tutors (package_id, tutor_id) VALUES (1, 9)")
+        self.run_sql("UPDATE tutor_profiles SET headline = 'SAT math and physics' WHERE user_id = 8")
+
+    def section(self, email="sam@example.edu", student_id=1, when=None):
+        return dashboard_section(self.dashboard(email, student_id, when), "my-tutors")
+
+    def tutor_links(self, html):
+        return re.findall(r'href="/tutors/(\d+)"', html)
+
+    def test_empty_before_a_first_session(self):
+        self.assertIn("Tutors show up here after a first session.", self.section())
+
+    def test_a_past_tutor_with_last_session_and_book_again(self):
+        self.add_session(at(days=-9))
+        self.add_session(at(days=-3))
+        section = self.section()
+        self.assertIn("Ada L", section)
+        self.assertIn("SAT math and physics", section)
+        self.assertIn("Last session: " + boston(at(days=-3)), section)
+        self.assertEqual(self.tutor_links(section), ["8"])
+        self.assertIn(">Book again<", section)
+
+    def test_an_upcoming_session_shows_next_instead(self):
+        self.add_session(at(days=-3))
+        self.booked(slot="S7")
+        self.booked(slot="S1")
+        section = self.section()
+        self.assertIn("Next session: " + boston(at(days=2, hours=8)), section)
+        self.assertNotIn("Last session", section)
+
+    def test_a_running_session_still_counts_as_next(self):
+        self.booked(slot="S1")
+        section = self.section(when=start_of(at(days=2, hours=8)) + timedelta(minutes=30))
+        self.assertIn("Next session: " + boston(at(days=2, hours=8)), section)
+
+    def test_once_it_ends_it_becomes_the_last_session(self):
+        self.booked(slot="S1")
+        section = self.section(when=start_of(at(days=2, hours=9)))
+        self.assertIn("Last session: " + boston(at(days=2, hours=8)), section)
+
+    def test_one_entry_per_tutor(self):
+        for day in [2, 4, 6]:
+            self.add_session(at(days=-day))
+        self.assertEqual(self.section().count("Ada L"), 1)
+
+    def test_cancelled_only_tutors_are_left_out(self):
+        gone = self.add_session(at(days=-3), tutor_id=9)
+        self.cancel_as(gone, "admin", 6)
+        self.add_session(at(days=-5))
+        section = self.section()
+        self.assertEqual(self.section().count("<li>"), 1)
+        self.assertNotIn("Ben H", section)
+
+    def test_a_cancelled_session_does_not_count_as_next(self):
+        self.add_session(at(days=-3))
+        upcoming = self.booked(slot="S1")
+        self.cancel_as(upcoming, "admin", 6)
+        section = self.section()
+        self.assertIn("Last session: " + boston(at(days=-3)), section)
+        self.assertNotIn("Next session", section)
+
+    def test_most_recent_first(self):
+        self.add_session(at(days=-9))                # Ada, longer ago
+        self.add_session(at(days=-2), tutor_id=9)    # Ben, more recent
+        self.run_sql("UPDATE tutor_profiles SET searchable = 1 WHERE user_id = 9")
+        self.assertEqual(self.tutor_links(self.section()), ["9", "8"])
+
+    def test_an_upcoming_session_makes_a_tutor_most_recent(self):
+        self.add_session(at(days=-2), tutor_id=9)
+        self.run_sql("UPDATE tutor_profiles SET searchable = 1 WHERE user_id = 9")
+        self.booked(slot="S1")  # Ada, in the future
+        self.assertEqual(self.tutor_links(self.section()), ["8", "9"])
+
+    def test_tutors_no_longer_public_keep_the_name_only(self):
+        self.add_session(at(days=-3), tutor_id=9)
+        self.run_sql("UPDATE tutor_profiles SET headline = 'Hidden headline' WHERE user_id = 9")
+        for change in ["UPDATE tutor_profiles SET searchable = 0 WHERE user_id = 9",
+                       "UPDATE users SET status = 'inactive' WHERE id = 9"]:
+            with self.subTest(change=change):
+                self.run_sql("UPDATE tutor_profiles SET searchable = 1 WHERE user_id = 9")
+                self.run_sql("UPDATE users SET status = 'active' WHERE id = 9")
+                self.run_sql(change)
+                section = self.section()
+                self.assertIn("Ben H", section)
+                self.assertIn("Not taking bookings right now", section)
+                self.assertEqual(self.tutor_links(section), [])
+                self.assertNotIn("Hidden headline", section)
+
+    def test_a_tutor_back_in_public_gets_the_link_again(self):
+        self.add_session(at(days=-3), tutor_id=9)
+        self.run_sql("UPDATE tutor_profiles SET searchable = 1 WHERE user_id = 9")
+        section = self.section()
+        self.assertEqual(self.tutor_links(section), ["9"])
+        # The link leads to a profile that opens.
+        self.assertEqual(app.test_client().get("/tutors/9").status_code, 200)
+
+    def test_marked_completed_before_its_end_still_shows_a_date(self):
+        # Marked completed early (an admin fix): it counts as the last session, so the page never lacks a date.
+        start = self.booked(slot="S1")
+        self.run_sql("UPDATE sessions SET status = 'completed' WHERE id = ?", (start,))
+        section = self.section()
+        self.assertIn("Last session: " + boston(at(days=2, hours=8)), section)
+
+    def test_only_this_students_tutors(self):
+        self.add_session(at(days=-3), student_id=5, purchase_id=3)  # Maya with Ada
+        self.assertIn("Tutors show up here after a first session.", self.section())
+        self.assertIn("Ada L", self.section("paula@example.edu", 5))
+
+    def test_the_tutor_name_is_public_only(self):
+        self.add_session(at(days=-3))
+        section = self.section()
+        self.assertNotIn("Lovelace", section)
+        self.assertNotIn("ada@example.edu", section)
+
+    def test_the_headline_is_escaped(self):
+        self.add_session(at(days=-3))
+        self.run_sql("UPDATE tutor_profiles SET headline = '<script>x</script>' WHERE user_id = 8")
+        section = self.section()
+        self.assertNotIn("<script>", section)
+        self.assertIn("&lt;script&gt;", section)
+
+    def test_it_sits_between_upcoming_and_past(self):
+        html = self.dashboard()
+        self.assertLess(html.index('id="upcoming"'), html.index('id="my-tutors"'))
+        self.assertLess(html.index('id="my-tutors"'), html.index('id="past"'))
 
 
 class TestJoinState(unittest.TestCase):
