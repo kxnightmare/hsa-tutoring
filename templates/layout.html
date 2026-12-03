@@ -31,6 +31,10 @@
         <span class="nav-account">
             {% if g.user %}
                 <span class="nav-greeting">Hi, {{ g.user.first_name }}</span>
+                {# Students and parents get a Dashboard link (milestone 6). Tutors and admins get their own pages later. #}
+                {% if g.user.role in ("student", "parent") %}
+                    <a class="nav-link" href="{{ url_for('my_dashboard') }}">Dashboard</a>
+                {% endif %}
                 <a class="nav-link" href="{{ url_for('account') }}">Account</a>
                 {# Logout is a POST form with a CSRF token, not a link (see logout() in app.py for why). #}
                 <form class="nav-form" method="post" action="{{ url_for('logout') }}">

@@ -801,10 +801,11 @@ def start_logged_in_session(user_id, remember):
 
 def landing_page(user):
     """Where someone goes right after logging in, when no safe "next" page was given."""
-    # Students and parents are here to find a tutor. Tutors and admins go home until their own
+    # Students and parents land on the dashboard (Marcus's decision, milestone 6). /dashboard sends a student
+    # to their own page and a parent to the child chooser. Tutors and admins go home until their own
     # pages exist (milestones 7 and 8).
     if user["role"] in ("student", "parent"):
-        return url_for("tutors")
+        return url_for("my_dashboard")
     return url_for("index")
 
 
@@ -2522,25 +2523,12 @@ def cancel_allowed(session_row):
 @app.route("/students/<int:student_id>/sessions")
 @login_required
 def student_sessions(student_id):
-    # can_act_for first: the student themself, a linked parent, or an admin.
+    # The milestone 5 upcoming list now lives on the dashboard (Marcus's decision, milestone 6). The old address
+    # keeps working by sending people there, so saved links and bookmarks do not break.
+    # can_act_for first, so a stranger gets the same 404 as before and never a redirect that hints the id exists.
     if not can_act_for(student_id):
         abort(404)
-    student = db.query("SELECT id, first_name, last_name FROM users WHERE id = ?", (student_id,), one=True)
-    # Upcoming only (Marcus's decision): not cancelled, and not finished yet. Soonest first.
-    # Past and cancelled sessions come with the milestone 6 dashboard.
-    upcoming = db.query(
-        f"""
-        SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.type, sessions.location,
-               {PUBLIC_NAME_SQL} AS tutor_name
-        FROM sessions
-        JOIN users ON users.id = sessions.tutor_id
-        JOIN tutor_profiles ON tutor_profiles.user_id = sessions.tutor_id
-        WHERE sessions.student_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
-        ORDER BY sessions.start_at, sessions.id
-        """,
-        (student_id, utc_now().strftime(UTC_FORMAT)),
-    )
-    return render_template("sessions.html", student=student, upcoming=upcoming)
+    return redirect(url_for("student_dashboard", student_id=student_id))
 
 
 @app.route("/students/<int:student_id>/sessions/<int:session_id>/cancel", methods=["GET", "POST"])
@@ -2603,4 +2591,144 @@ def cancel_session(student_id, session_id):
         return show(CANCEL_NOT_UPCOMING_ERROR, 400)
 
     flash("Cancelled. The minutes went back to the package.")
-    return redirect(url_for("student_sessions", student_id=student_id))
+    # Back to the dashboard, where the upcoming list now lives (milestone 6).
+    return redirect(url_for("student_dashboard", student_id=student_id))
+
+
+# ============================================================
+# Student dashboard (milestone 6, Marcus's decisions)
+#   /dashboard                       a student goes to their own dashboard; a parent picks a child
+#                                    (one child skips the question, like booking does)
+#   /students/<id>/dashboard         upcoming sessions with a Join button, and hours left per package
+# Every query here is limited to ONE student and the page asks can_act_for first, so changing the number in
+# the address never shows someone else's sessions or packages.
+# ============================================================
+
+# The Join button appears this many minutes before a session starts and stays until the session ends.
+JOIN_OPENS_MINUTES = 15
+
+
+def join_state(session_row, now):
+    """What the dashboard shows in place of a Join button for one upcoming session.
+
+    Returns one of:
+      "in_person"  an in-person session: no link at all, the location is shown instead
+      "no_link"    online, but the tutor has not added a meeting link yet (tutors add links in milestone 7)
+      "open"       online, has a link, and now is inside the window: JOIN_OPENS_MINUTES before the start until the end
+      "not_yet"    online, has a link, but the window has not opened yet
+    The link itself is only put in the page for "open", so it is not handed out days ahead.
+    """
+    if session_row["type"] != "online":
+        return "in_person"
+    if not session_row["meeting_link"]:
+        return "no_link"
+    # Stored times are UTC text in one fixed format, so comparing the text compares the times.
+    opens_at = (now + timedelta(minutes=JOIN_OPENS_MINUTES)).strftime(UTC_FORMAT)
+    now_text = now.strftime(UTC_FORMAT)
+    # Open when the start is at most 15 minutes away (start <= now + 15 min) and the session has not ended.
+    if session_row["start_at"] <= opens_at and now_text < session_row["end_at"]:
+        return "open"
+    return "not_yet"
+
+
+def family_children(parent_id):
+    """A parent's children linked by an active link, oldest link first, for the dashboard chooser.
+
+    Unlike booking, an inactive child (taking a break) is kept, so the family can still see past sessions and
+    packages. A deactivated child drops out through can_act_for, which every child here must pass, so this list
+    can never include a child the parent may not act for.
+    """
+    rows = db.query(
+        """
+        SELECT users.id, users.first_name, users.last_name FROM parent_students
+        JOIN users ON users.id = parent_students.student_id
+        WHERE parent_students.parent_id = ? AND parent_students.status = 'active'
+        ORDER BY parent_students.created_at, users.id
+        """,
+        (parent_id,),
+    )
+    return [row for row in rows if can_act_for(row["id"])]
+
+
+@app.route("/dashboard")
+@login_required
+def my_dashboard():
+    role = g.user["role"]
+
+    # A student only ever has one dashboard: their own.
+    if role == "student":
+        return redirect(url_for("student_dashboard", student_id=g.user["id"]))
+
+    if role == "parent":
+        children = family_children(g.user["id"])
+        # Marcus's decision: a parent with one child skips the question.
+        if len(children) == 1:
+            return redirect(url_for("student_dashboard", student_id=children[0]["id"]))
+        # Zero or several children: a short list (zero shows how to add or link a child).
+        return render_template("choose_dashboard.html", children=children)
+
+    # Tutors and admins have no student dashboard of their own. Admins open a student's dashboard by its
+    # address (a student picker comes with the admin pages in milestone 8); tutors get their own view in milestone 7.
+    return redirect(url_for("index"))
+
+
+@app.route("/students/<int:student_id>/dashboard")
+@login_required
+def student_dashboard(student_id):
+    # can_act_for first: the student themself, a linked parent, or an admin. Anyone else gets 404.
+    if not can_act_for(student_id):
+        abort(404)
+
+    # Named columns only (never the email or password hash).
+    student = db.query("SELECT id, first_name, last_name FROM users WHERE id = ?", (student_id,), one=True)
+
+    # Read the clock once, so every part of the page agrees on "now".
+    now = utc_now()
+
+    # Upcoming: not cancelled and not finished yet, soonest first. A session that has started but not ended is
+    # still here, so its Join button works for the whole session.
+    rows = db.query(
+        f"""
+        SELECT sessions.id, sessions.start_at, sessions.end_at, sessions.minutes, sessions.type, sessions.location,
+               sessions.meeting_link, sessions.tutor_id, {PUBLIC_NAME_SQL} AS tutor_name
+        FROM sessions
+        JOIN users ON users.id = sessions.tutor_id
+        JOIN tutor_profiles ON tutor_profiles.user_id = sessions.tutor_id
+        WHERE sessions.student_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
+        ORDER BY sessions.start_at, sessions.id
+        """,
+        (student_id, now.strftime(UTC_FORMAT)),
+    )
+    # dict(row) makes each row editable, so the Join state can be added. The meeting link is removed unless
+    # the Join window is open, so the page never carries a link the button does not show.
+    upcoming = []
+    for row in rows:
+        item = dict(row)
+        item["join"] = join_state(row, now)
+        if item["join"] != "open":
+            item["meeting_link"] = None
+        upcoming.append(item)
+
+    # Packages: active purchases only (Marcus's decision: revoked packages stay hidden). The total counts admin
+    # corrections, so "hours left of total" always adds up. Oldest first, the same order booking picks from.
+    packages = db.query(
+        """
+        SELECT purchases.id, packages.name, purchases.purchased_at,
+               purchases.minutes_purchased + purchases.minutes_adjusted AS minutes_total,
+               purchases.minutes_purchased + purchases.minutes_adjusted - purchases.minutes_used AS minutes_left
+        FROM purchases
+        JOIN packages ON packages.id = purchases.package_id
+        WHERE purchases.student_id = ? AND purchases.status = 'active'
+        ORDER BY purchases.purchased_at, purchases.id
+        """,
+        (student_id,),
+    )
+    # Packages with time left go first; used-up ones get a smaller list below (Marcus's decision).
+    # "<= 0" also covers an admin correction that took away more than was left.
+    with_hours = [row for row in packages if row["minutes_left"] > 0]
+    used_up = [row for row in packages if row["minutes_left"] <= 0]
+
+    return render_template(
+        "dashboard.html", student=student, upcoming=upcoming, with_hours=with_hours, used_up=used_up,
+        join_opens_minutes=JOIN_OPENS_MINUTES,
+    )

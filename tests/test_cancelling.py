@@ -1,5 +1,5 @@
-# tests/test_cancelling.py checks the upcoming sessions list and cancelling (milestone 5, Marcus's decisions):
-#   /students/<id>/sessions                     upcoming only, soonest first, linked from Account
+# tests/test_cancelling.py checks cancelling (milestone 5, Marcus's decisions):
+#   /students/<id>/sessions                     the old upcoming list, now a redirect to the dashboard (milestone 6)
 #   /students/<id>/sessions/<id>/cancel         a confirm page, then cancel: until 24 hours before for families,
 #                                               any time before the start for an admin
 #
@@ -57,18 +57,20 @@ class CancelTestCase(BookingTestCase):
 
 
 class TestSessionsList(CancelTestCase):
+    """The milestone 5 upcoming-list checks, unchanged, pointed at the dashboard where the list now lives (milestone 6)."""
 
     def test_account_links_to_the_list(self):
-        self.assertIn('href="/students/1/sessions"', self.browser("sam@example.edu").get("/account").get_data(as_text=True))
+        self.assertIn('href="/students/1/dashboard"', self.browser("sam@example.edu").get("/account").get_data(as_text=True))
         paula = self.browser("paula@example.edu").get("/account").get_data(as_text=True)
-        self.assertIn('href="/students/5/sessions"', paula)
-        self.assertIn('href="/students/7/sessions"', paula)
+        self.assertIn('href="/students/5/dashboard"', paula)
+        self.assertIn('href="/students/7/dashboard"', paula)
 
     def test_upcoming_sessions_soonest_first(self):
         later = self.booked(slot="S7")
         sooner = self.booked(slot="S1")
-        html = self.browser("sam@example.edu").get("/students/1/sessions").get_data(as_text=True)
-        self.assertIn("Upcoming sessions for Sam Lee", html)
+        html = self.browser("sam@example.edu").get("/students/1/dashboard").get_data(as_text=True)
+        self.assertIn("<h1>Sam Lee</h1>", html)
+        self.assertIn("Upcoming sessions", html)
         links = re.findall(r'href="/students/1/sessions/(\d+)"', html)
         self.assertEqual(links, [str(sooner), str(later)])
         self.assertIn("Ada L", html)
@@ -78,20 +80,42 @@ class TestSessionsList(CancelTestCase):
         cancelled = self.booked(slot="S7")
         self.cancel(self.browser("sam@example.edu"), cancelled)
         self.booked("paula@example.edu", 5, "S2", purchase_id="3")  # Maya's
-        html = self.browser("sam@example.edu").get("/students/1/sessions").get_data(as_text=True)
+        html = self.browser("sam@example.edu").get("/students/1/dashboard").get_data(as_text=True)
         self.assertEqual(re.findall(r'href="/students/1/sessions/(\d+)"', html), [str(kept)])
         # Once the session has ended, it leaves the list too.
         with patch("app.utc_now", return_value=NOW + timedelta(days=3)):
-            html = self.browser("sam@example.edu").get("/students/1/sessions").get_data(as_text=True)
+            html = self.browser("sam@example.edu").get("/students/1/dashboard").get_data(as_text=True)
         self.assertIn("No upcoming sessions.", html)
 
     def test_who_can_see_the_list(self):
         for email in ["sam@example.edu", "rob@example.edu", "admin@example.edu"]:
             with self.subTest(email=email):
-                self.assertEqual(self.browser(email).get("/students/1/sessions").status_code, 200)
+                self.assertEqual(self.browser(email).get("/students/1/dashboard").status_code, 200)
+        for email in ["josé@example.edu", "paula@example.edu", "ada@example.edu"]:
+            with self.subTest(email=email):
+                self.assertEqual(self.browser(email).get("/students/1/dashboard").status_code, 404)
+        response = app.test_client().get("/students/1/dashboard")
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login", response.headers["Location"])
+
+
+class TestOldSessionsAddress(CancelTestCase):
+    """The milestone 5 list at /students/<id>/sessions moved to the dashboard (Marcus's decision, milestone 6).
+    The old address keeps working by redirecting, but only for people who could see it before."""
+
+    def test_the_old_address_redirects_to_the_dashboard(self):
+        for email in ["sam@example.edu", "rob@example.edu", "admin@example.edu"]:
+            with self.subTest(email=email):
+                response = self.browser(email).get("/students/1/sessions")
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(response.headers["Location"], "/students/1/dashboard")
+
+    def test_strangers_still_get_404_not_a_redirect(self):
+        # A redirect would hint that the student exists. Everyone else gets the same 404 as before.
         for email in ["josé@example.edu", "paula@example.edu", "ada@example.edu"]:
             with self.subTest(email=email):
                 self.assertEqual(self.browser(email).get("/students/1/sessions").status_code, 404)
+        self.assertEqual(self.browser("sam@example.edu").get("/students/999/sessions").status_code, 404)
         response = app.test_client().get("/students/1/sessions")
         self.assertEqual(response.status_code, 302)
         self.assertIn("/login", response.headers["Location"])
@@ -123,13 +147,13 @@ class TestCancelling(CancelTestCase):
         client = self.browser("sam@example.edu")
         response = self.cancel(client, session_id)
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers["Location"], "/students/1/sessions")
+        self.assertEqual(response.headers["Location"], "/students/1/dashboard")
         row = self.session_row(session_id)
         self.assertEqual((row["status"], row["cancelled_by"], row["cancelled_by_user"]), ("cancelled", "student", 1))
         self.assertEqual(row["cancelled_at"], NOW.strftime("%Y-%m-%dT%H:%M:%SZ"))
         self.assertEqual(self.minutes_used(), 0)
         self.assertEqual(self.slot_status("S1"), "open")
-        self.assertIn("Cancelled. The minutes went back to the package.", client.get("/students/1/sessions").get_data(as_text=True))
+        self.assertIn("Cancelled. The minutes went back to the package.", client.get("/students/1/dashboard").get_data(as_text=True))
 
     def test_a_two_hour_session_gives_both_slots_back(self):
         session_id = self.booked(minutes="120")

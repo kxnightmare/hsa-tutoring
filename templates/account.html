@@ -52,9 +52,9 @@
         {% endif %}
     {% endif %}
 
-    {# A student's own upcoming sessions (milestone 5). #}
+    {# A student's own dashboard: sessions and packages (milestone 6). #}
     {% if me.role == "student" %}
-        <p><a href="{{ url_for('student_sessions', student_id=me.id) }}">My sessions</a></p>
+        <p><a href="{{ url_for('student_dashboard', student_id=me.id) }}">Dashboard</a></p>
     {% endif %}
 
     {# A student sees every parent who can act for them, and can create a link code for a new one. #}
@@ -98,8 +98,8 @@
                         {% if child.graduation_year %}
                             <span class="muted">· Class of {{ child.graduation_year }}</span>
                         {% endif %}
-                        {# Each child's upcoming sessions (milestone 5). The page checks can_act_for. #}
-                        <a class="child-action" href="{{ url_for('student_sessions', student_id=child.id) }}">Sessions</a>
+                        {# Each child's dashboard: sessions and packages (milestone 6). The page checks can_act_for. #}
+                        <a class="child-action" href="{{ url_for('student_dashboard', student_id=child.id) }}">Dashboard</a>
                         {# The child's id is in the address. That page checks can_act_for before showing anything. #}
                         <a class="child-action" href="{{ url_for('student_welcome', student_id=child.id) }}">
                             {% if child.has_intake %}Change answers{% else %}Finish welcome questions{% endif %}

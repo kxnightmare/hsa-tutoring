@@ -198,14 +198,15 @@ class TestCsrf(LoginTestCase):
 
 class TestSuccessfulLogin(LoginTestCase):
 
-    def test_student_logs_in_and_lands_on_find_a_tutor(self):
+    def test_student_logs_in_and_lands_on_the_dashboard(self):
+        # Marcus's decision (milestone 6): students and parents land on /dashboard, which sends each one on.
         response = self.login("sam@example.edu")
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers["Location"], "/tutors")
+        self.assertEqual(response.headers["Location"], "/dashboard")
         self.assertEqual(self.logged_in_id(), 1)
 
-    def test_parent_lands_on_find_a_tutor(self):
-        self.assertEqual(self.login("paula@example.edu").headers["Location"], "/tutors")
+    def test_parent_lands_on_the_dashboard(self):
+        self.assertEqual(self.login("paula@example.edu").headers["Location"], "/dashboard")
 
     def test_admin_and_tutor_land_on_home(self):
         self.assertEqual(self.login("admin@example.edu").headers["Location"], "/")
@@ -247,7 +248,7 @@ class TestSuccessfulLogin(LoginTestCase):
         self.login("sam@example.edu")
         response = self.client.get("/login")
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers["Location"], "/tutors")
+        self.assertEqual(response.headers["Location"], "/dashboard")
 
 
 class TestLoginCookie(LoginTestCase):
@@ -548,7 +549,7 @@ class TestNextPage(LoginTestCase):
             with self.subTest(next=bad):
                 client = app.test_client()
                 response = self.login("sam@example.edu", next_url=bad, client=client)
-                self.assertEqual(response.headers["Location"], "/tutors")
+                self.assertEqual(response.headers["Location"], "/dashboard")
 
     def test_unsafe_next_in_the_url_never_reaches_the_page(self):
         html = self.client.get("/login?next=https://evil.example").get_data(as_text=True)

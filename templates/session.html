@@ -41,5 +41,5 @@
     {% endif %}
 
     <p><a href="{{ url_for('tutor_profile', tutor_id=session_row.tutor_id) }}">Book another time with {{ session_row.tutor_name }}</a></p>
-    <p><a href="{{ url_for('student_sessions', student_id=student_id) }}">All upcoming sessions</a></p>
+    <p><a href="{{ url_for('student_dashboard', student_id=student_id) }}">Back to the dashboard</a></p>
 {% endblock %}

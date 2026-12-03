@@ -1,0 +1,26 @@
+{#
+  choose_dashboard.html: a parent picks which child's dashboard to open (milestone 6).
+  Shown only when the parent has zero or several children (one child skips straight to that dashboard).
+  Receives: children (each already checked with can_act_for).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Dashboard | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Dashboard</h1>
+
+    {% if children %}
+        <ul class="child-list">
+            {% for child in children %}
+                <li>
+                    {# Each dashboard has the child's id in the address, checked again there. #}
+                    <a href="{{ url_for('student_dashboard', student_id=child.id) }}">{{ child.first_name }} {{ child.last_name }}</a>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>No children are linked to this account yet.</p>
+        <p><a href="{{ url_for('add_child') }}">Add a child</a> or <a href="{{ url_for('link_child') }}">link an existing child</a> first.</p>
+    {% endif %}
+{% endblock %}
