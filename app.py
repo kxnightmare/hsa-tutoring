@@ -2859,10 +2859,29 @@ def tutor_home():
         (tutor_id, utc_now().strftime(UTC_FORMAT)),
     )
 
+    # To mark: this tutor's sessions that have ended within the last MARK_WINDOW_DAYS days and are still
+    # 'upcoming' (not marked yet). Oldest first, because those are the closest to leaving the list.
+    # mark_window_start gives the same window mark_allowed uses, so the list and the save always agree.
+    now_text = utc_now().strftime(UTC_FORMAT)
+    to_mark = db.query(
+        """
+        SELECT sessions.id, sessions.start_at, sessions.minutes,
+               students.first_name AS student_first, students.last_name AS student_last
+        FROM sessions
+        JOIN users AS students ON students.id = sessions.student_id
+        WHERE sessions.tutor_id = ? AND sessions.status = 'upcoming' AND sessions.end_at <= ? AND sessions.end_at > ?
+        ORDER BY sessions.end_at, sessions.id
+        """,
+        (tutor_id, now_text, mark_window_start()),
+    )
+
     return render_template(
         "tutor_home.html",
         profile_status=tutor_profile_status(profile) if profile else "pending",
         upcoming=upcoming,
+        to_mark=to_mark,
+        mark_labels=MARK_LABELS,
+        mark_window_days=MARK_WINDOW_DAYS,
     )
 
 
@@ -2980,4 +2999,86 @@ def session_link(session_id):
         return show(status=400)
 
     flash("Link saved." if link else "Link removed.")
+    return redirect(url_for("tutor_home"))
+
+
+# ============================================================
+# Marking sessions (milestone 7, Budom's decisions)
+#   /tutor/sessions/<id>/mark/<outcome>    GET shows a confirm page, POST saves the mark
+# A tutor marks their own session Completed or Missed after it ends, within MARK_WINDOW_DAYS days.
+# A mark is final for the tutor; an admin fixes a wrong one (milestone 8).
+# A Missed session keeps its hours: marking never gives minutes back (decision 4).
+# The database adds two guards of its own (schema.sql): only an 'upcoming' session can be marked, and a
+# marked session can never be cancelled. The time rules live here, because the app's clock (utc_now) is the
+# one tests can set.
+# ============================================================
+
+# How long after a session ends the tutor can still mark it (Budom's decision).
+MARK_WINDOW_DAYS = 7
+
+# The two marks a tutor can choose, as stored in sessions.status and as shown on the page.
+# Any other word in the address is a 404, so the address can never set another status (like 'cancelled').
+MARK_LABELS = {"completed": "Completed", "missed": "Missed"}
+
+MARK_NOT_ALLOWED_ERROR = (
+    f"Only sessions that ended in the last {MARK_WINDOW_DAYS} days and are not marked yet can be marked here. "
+    "Contact HSA to fix an older session or a wrong mark."
+)
+
+
+def mark_window_start():
+    """The oldest end time that can still be marked, as UTC text: a session must end AFTER this moment."""
+    return (utc_now() - timedelta(days=MARK_WINDOW_DAYS)).strftime(UTC_FORMAT)
+
+
+def mark_allowed(session_row):
+    """True while the tutor can mark this session: still 'upcoming' (never marked or cancelled),
+    already ended, and ended less than MARK_WINDOW_DAYS days ago."""
+    return (
+        session_row["status"] == "upcoming"
+        and session_row["end_at"] <= utc_now().strftime(UTC_FORMAT)
+        and session_row["end_at"] > mark_window_start()
+    )
+
+
+@app.route("/tutor/sessions/<int:session_id>/mark/<outcome>", methods=["GET", "POST"])
+@role_required("tutor")
+def mark_session(session_id, outcome):
+    # An unknown outcome and another tutor's session both get the same plain 404.
+    if outcome not in MARK_LABELS:
+        abort(404)
+    # The same lookup as the link page: tutor_id = the logged-in tutor is part of it.
+    booked = own_session_for_link(session_id)
+    if booked is None:
+        abort(404)
+
+    allowed = mark_allowed(booked)
+
+    def show(status=200):
+        return render_template(
+            "tutor_mark.html", session_row=booked, allowed=allowed, outcome=outcome,
+            label=MARK_LABELS[outcome], not_allowed_message=MARK_NOT_ALLOWED_ERROR,
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if not allowed:
+        # Checked again on submit: the session may have been marked, cancelled, or left the window meanwhile.
+        return show(400)
+
+    # Every rule is repeated inside the UPDATE (own session, still upcoming, ended, inside the window), so a
+    # double click or a second open tab can never mark the same session twice. rowcount says if it happened.
+    with db.transaction() as con:
+        changed = con.execute(
+            """
+            UPDATE sessions SET status = ?
+            WHERE id = ? AND tutor_id = ? AND status = 'upcoming' AND end_at <= ? AND end_at > ?
+            """,
+            (outcome, session_id, g.user["id"], utc_now().strftime(UTC_FORMAT), mark_window_start()),
+        ).rowcount
+    if changed != 1:
+        allowed = False
+        return show(400)
+
+    flash(f"Marked {MARK_LABELS[outcome]}.")
     return redirect(url_for("tutor_home"))

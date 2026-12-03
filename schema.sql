@@ -929,6 +929,27 @@ BEGIN
     SELECT RAISE(ABORT, 'This account cannot cancel this session, or the cancelled_by label does not match it.');
 END;
 
+-- Marking a session (milestone 7): a session can become 'completed' or 'missed' only from 'upcoming'.
+-- Switching between 'completed' and 'missed' stays allowed, so an admin can fix a wrong mark (milestone 8).
+-- The time rules (only after the session ends, within 7 days) and the tutor-side rule that a mark is final
+-- live in app.py: a trigger only sees the real clock, while tests set the app's clock (utc_now) on purpose,
+-- and a trigger cannot tell who is making the change. The app also repeats the end-time rule inside its UPDATE.
+CREATE TRIGGER sessions_mark_only_from_upcoming
+BEFORE UPDATE OF status ON sessions
+FOR EACH ROW WHEN NEW.status IN ('completed', 'missed') AND OLD.status NOT IN ('completed', 'missed', 'upcoming')
+BEGIN
+    SELECT RAISE(ABORT, 'Only an upcoming session can be marked completed or missed.');
+END;
+
+-- A completed or missed session can never be cancelled. Cancelling gives the minutes back,
+-- and those minutes were already used (decision 4: a missed session keeps its hours).
+CREATE TRIGGER sessions_marked_cannot_be_cancelled
+BEFORE UPDATE OF status ON sessions
+FOR EACH ROW WHEN NEW.status = 'cancelled' AND OLD.status IN ('completed', 'missed')
+BEGIN
+    SELECT RAISE(ABORT, 'A completed or missed session cannot be cancelled.');
+END;
+
 -- No double booking: a live (not cancelled) session cannot overlap another live session
 -- for the same tutor or the same student. Two sessions overlap when each starts before the other ends.
 -- This runs when a session is booked, and when a cancelled session is brought back.

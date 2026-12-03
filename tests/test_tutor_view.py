@@ -7,6 +7,9 @@
 # re reads lists out of pages.
 import re
 
+# sqlite3 lets the database-rule tests catch IntegrityError when a trigger refuses a change.
+import sqlite3
+
 # unittest is Python's built-in testing tool.
 import unittest
 
@@ -22,9 +25,12 @@ from unittest.mock import patch
 # EDGE (12 hours ahead). Ben's slot HIDDEN (2 days 8 hours ahead). Purchases: [1] Sam, [3] Maya,
 # [4] José (package 2, which only Ben teaches). NOW is frozen.
 from test_booking import NOW, BookingTestCase, at
-from test_dashboard import dashboard_section
+from test_dashboard import dashboard_section, start_of
 
-from app import LINK_NOT_ALLOWED_ERROR, MAX_MEETING_LINK_LENGTH, app, meeting_link_problem
+from app import (
+    LINK_NOT_ALLOWED_ERROR, MARK_LABELS, MARK_NOT_ALLOWED_ERROR, MARK_WINDOW_DAYS, MAX_MEETING_LINK_LENGTH, app,
+    meeting_link_problem,
+)
 
 LINK = "https://meet.example.edu/room-42"
 
@@ -306,8 +312,10 @@ class TestMeetingLinks(TutorViewTestCase):
                     self.run_sql("UPDATE sessions SET status = 'cancelled', cancelled_by = 'admin', cancelled_by_user = 6, "
                                  "cancelled_at = ? WHERE id = ?", (at(), self.session_id))
                 else:
-                    self.run_sql("UPDATE sessions SET status = ?, cancelled_by = NULL, cancelled_by_user = NULL, "
-                                 "cancelled_at = NULL WHERE id = ?", (status, self.session_id))
+                    # Back to upcoming first: only an upcoming session can be marked (sessions_mark_only_from_upcoming).
+                    self.run_sql("UPDATE sessions SET status = 'upcoming', cancelled_by = NULL, cancelled_by_user = NULL, "
+                                 "cancelled_at = NULL WHERE id = ?", (self.session_id,))
+                    self.run_sql("UPDATE sessions SET status = ? WHERE id = ?", (status, self.session_id))
                 self.assertEqual(self.save(LINK).status_code, 400)
                 self.assertIsNone(self.stored())
                 # The page itself explains and shows no form.
@@ -357,3 +365,307 @@ class TestMeetingLinkProblem(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMarkingSessions(TutorViewTestCase):
+    """Step 3a: the tutor marks their own ended sessions Completed or Missed (Budom's decisions 3 and 4)."""
+
+    def setUp(self):
+        super().setUp()
+        self.session_id = self.booked()  # Sam with Ada, online, starts 2 days 8 hours after NOW, 1 hour long
+        # END is when that session ends; AFTER is one hour later, a normal time to mark it.
+        self.END = start_of(at(days=2, hours=9))
+        self.AFTER = self.END + timedelta(hours=1)
+
+    def path(self, outcome="completed", session_id=None):
+        return f"/tutor/sessions/{session_id or self.session_id}/mark/{outcome}"
+
+    def mark(self, outcome="completed", email="ada@example.edu", session_id=None, when=None, token=True):
+        """Press the confirm button: POST to the mark page at time `when` (AFTER by default)."""
+        client = self.browser(email)
+        data = {"csrf_token": self.page_token(client, "/account")} if token else {}
+        with patch("app.utc_now", return_value=when or self.AFTER):
+            return client.post(self.path(outcome, session_id), data=data)
+
+    def confirm_page(self, outcome="completed", email="ada@example.edu", session_id=None, when=None):
+        with patch("app.utc_now", return_value=when or self.AFTER):
+            return self.browser(email).get(self.path(outcome, session_id))
+
+    def status(self, session_id=None):
+        return self.db_value("SELECT status FROM sessions WHERE id = ?", (session_id or self.session_id,))
+
+    def to_mark_ids(self, when=None, email="ada@example.edu"):
+        """Session ids listed in the To mark section (each appears once per outcome link)."""
+        html = self.home(email, when or self.AFTER)
+        # The section is left out of the page entirely when nothing is waiting.
+        if 'id="to-mark"' not in html:
+            return []
+        section = dashboard_section(html, "to-mark")
+        # dict.fromkeys drops the repeat (two outcome links per session) and keeps page order.
+        return list(dict.fromkeys(re.findall(r"/tutor/sessions/(\d+)/mark/", section)))
+
+    # --- Budom's numbers ---
+
+    def test_the_window_is_7_days(self):
+        self.assertEqual(MARK_WINDOW_DAYS, 7)  # Budom's decision 3, written as 7 on purpose
+
+    def test_only_two_marks_exist(self):
+        self.assertEqual(MARK_LABELS, {"completed": "Completed", "missed": "Missed"})
+
+    # --- when a session can be marked ---
+
+    def test_not_before_it_ends(self):
+        one_second_early = self.END - timedelta(seconds=1)
+        self.assertEqual(self.to_mark_ids(one_second_early), [])
+        self.assertEqual(self.mark(when=one_second_early).status_code, 400)
+        self.assertEqual(self.status(), "upcoming")
+
+    def test_from_the_moment_it_ends(self):
+        self.assertEqual(self.to_mark_ids(self.END), [str(self.session_id)])
+        self.assertEqual(self.mark(when=self.END).status_code, 302)
+        self.assertEqual(self.status(), "completed")
+
+    def test_the_last_moment_of_the_window(self):
+        last = self.END + timedelta(days=MARK_WINDOW_DAYS) - timedelta(seconds=1)
+        self.assertEqual(self.to_mark_ids(last), [str(self.session_id)])
+        self.assertEqual(self.mark("missed", when=last).status_code, 302)
+        self.assertEqual(self.status(), "missed")
+
+    def test_closed_exactly_7_days_after_the_end(self):
+        closed = self.END + timedelta(days=MARK_WINDOW_DAYS)
+        self.assertEqual(self.to_mark_ids(closed), [])
+        self.assertEqual(self.mark(when=closed).status_code, 400)
+        self.assertEqual(self.status(), "upcoming")
+        # The page explains why and shows no button.
+        html = self.confirm_page(when=closed).get_data(as_text=True)
+        self.assertIn(MARK_NOT_ALLOWED_ERROR, html)
+        self.assertNotIn("Yes, mark", html)
+
+    def test_a_cancelled_session_cannot_be_marked(self):
+        client = self.browser("sam@example.edu")
+        client.post(f"/students/1/sessions/{self.session_id}/cancel", data={"csrf_token": self.page_token(client, "/account")})
+        self.assertEqual(self.status(), "cancelled")
+        self.assertEqual(self.to_mark_ids(), [])
+        for outcome in MARK_LABELS:
+            with self.subTest(outcome=outcome):
+                self.assertEqual(self.mark(outcome).status_code, 400)
+                self.assertEqual(self.status(), "cancelled")
+
+    def test_in_person_sessions_can_be_marked_too(self):
+        session_id = self.booked(slot="S7", type="in_person", location="Lamont Library")
+        after = start_of(at(days=3, hours=9)) + timedelta(minutes=5)
+        self.assertEqual(self.mark("completed", session_id=session_id, when=after).status_code, 302)
+        self.assertEqual(self.status(session_id), "completed")
+
+    # --- marking ---
+
+    def test_marking_completed(self):
+        response = self.mark("completed")
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].endswith("/tutor"))
+        self.assertEqual(self.status(), "completed")
+        # It leaves the To mark list, and the section disappears when nothing is left.
+        html = self.home(when=self.AFTER)
+        self.assertNotIn('id="to-mark"', html)
+
+    def test_the_confirmation_message_is_shown(self):
+        client = self.browser("ada@example.edu")
+        token = self.page_token(client, "/account")
+        with patch("app.utc_now", return_value=self.AFTER):
+            client.post(self.path("missed"), data={"csrf_token": token})
+            self.assertIn("Marked Missed.", client.get("/tutor").get_data(as_text=True))
+
+    def test_missed_keeps_the_hours_used(self):
+        used = "SELECT minutes_used FROM purchases WHERE id = 1"
+        before = self.db_value(used)
+        self.assertEqual(self.mark("missed").status_code, 302)
+        self.assertEqual(self.status(), "missed")
+        self.assertEqual(self.db_value(used), before)  # decision 4: no refund
+
+    def test_completed_keeps_the_hours_used(self):
+        used = "SELECT minutes_used FROM purchases WHERE id = 1"
+        before = self.db_value(used)
+        self.mark("completed")
+        self.assertEqual(self.db_value(used), before)
+
+    def test_a_mark_is_final_for_the_tutor(self):
+        self.mark("completed")
+        for outcome in MARK_LABELS:
+            with self.subTest(outcome=outcome):
+                self.assertEqual(self.mark(outcome).status_code, 400)
+                self.assertEqual(self.status(), "completed")
+                html = self.confirm_page(outcome).get_data(as_text=True)
+                self.assertIn(MARK_NOT_ALLOWED_ERROR, html)
+                self.assertNotIn("Yes, mark", html)
+
+    def test_the_family_sees_the_mark(self):
+        self.mark("missed")
+        with patch("app.utc_now", return_value=self.AFTER):
+            html = self.browser("sam@example.edu").get("/students/1/dashboard").get_data(as_text=True)
+        self.assertIn(">Missed<", dashboard_section(html, "past"))
+
+    # --- the confirm page ---
+
+    def test_the_confirm_page(self):
+        response = self.confirm_page("completed")
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Mark as Completed?", html)
+        self.assertIn("This is final.", html)
+        self.assertIn("Sam", html)
+        self.assertIn("Yes, mark Completed", html)
+        self.assertNotIn("stay used", html)
+        # Opening the page saves nothing.
+        self.assertEqual(self.status(), "upcoming")
+
+    def test_the_missed_confirm_page_says_the_hours_stay_used(self):
+        html = self.confirm_page("missed").get_data(as_text=True)
+        self.assertIn("Mark as Missed?", html)
+        self.assertIn("The hours for this session stay used.", html)
+        self.assertIn("Yes, mark Missed", html)
+
+    # --- the To mark list ---
+
+    def test_the_list_links_both_outcomes(self):
+        section = dashboard_section(self.home(when=self.AFTER), "to-mark")
+        for outcome, label in MARK_LABELS.items():
+            with self.subTest(outcome=outcome):
+                self.assertIn(f'href="{self.path(outcome)}">{label}<', section)
+
+    def test_oldest_first(self):
+        later = self.booked(slot="S7")  # ends one day after the first
+        after_both = start_of(at(days=3, hours=9)) + timedelta(minutes=1)
+        self.assertEqual(self.to_mark_ids(after_both), [str(self.session_id), str(later)])
+
+    def test_student_names_only(self):
+        section = dashboard_section(self.home(when=self.AFTER), "to-mark")
+        self.assertIn("Sam", section)
+        self.assertNotIn("@", section)  # no email addresses
+
+    def test_the_upcoming_list_and_the_to_mark_list_never_overlap(self):
+        for when in [self.END - timedelta(seconds=1), self.END]:
+            with self.subTest(when=when):
+                html = self.home(when=when)
+                listed_upcoming = bool(self.upcoming_items(html))
+                listed_to_mark = bool(self.to_mark_ids(when))
+                self.assertNotEqual(listed_upcoming, listed_to_mark)
+
+    def test_only_the_tutors_own_sessions_are_listed(self):
+        ben = self.ben_session()  # same time as Sam's, with Ben
+        self.assertEqual(self.to_mark_ids(), [str(self.session_id)])
+        self.assertEqual(self.to_mark_ids(email="ben@example.edu"), [str(ben)])
+
+    # --- who can mark ---
+
+    def test_another_tutor_gets_404(self):
+        for outcome in MARK_LABELS:
+            with self.subTest(outcome=outcome):
+                self.assertEqual(self.confirm_page(outcome, email="ben@example.edu").status_code, 404)
+                self.assertEqual(self.mark(outcome, email="ben@example.edu").status_code, 404)
+                self.assertEqual(self.status(), "upcoming")
+
+    def test_families_and_admins_get_403(self):
+        for email in ["sam@example.edu", "rob@example.edu", "admin@example.edu"]:
+            with self.subTest(email=email):
+                self.assertEqual(self.confirm_page(email=email).status_code, 403)
+                self.assertEqual(self.mark(email=email).status_code, 403)
+                self.assertEqual(self.status(), "upcoming")
+
+    def test_logged_out_goes_to_login(self):
+        response = app.test_client().get(self.path())
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login", response.headers["Location"])
+
+    def test_unknown_outcomes_are_404(self):
+        for outcome in ["cancelled", "upcoming", "Completed", "complete", "missed ", "%00"]:
+            with self.subTest(outcome=outcome):
+                self.assertEqual(self.confirm_page(outcome).status_code, 404)
+                self.assertEqual(self.mark(outcome).status_code, 404)
+                self.assertEqual(self.status(), "upcoming")
+
+    def test_missing_and_huge_ids_are_404(self):
+        for session_id in [999, 2 ** 63, 10 ** 30]:
+            with self.subTest(session_id=session_id):
+                self.assertEqual(self.confirm_page(session_id=session_id).status_code, 404)
+                self.assertEqual(self.mark(session_id=session_id).status_code, 404)
+
+    def test_no_form_token_saves_nothing(self):
+        self.assertEqual(self.mark(token=False).status_code, 400)
+        self.assertEqual(self.status(), "upcoming")
+
+    def test_get_never_saves(self):
+        for outcome in MARK_LABELS:
+            self.confirm_page(outcome)
+        self.assertEqual(self.status(), "upcoming")
+
+    # --- the UPDATE repeats every rule (a page opened a moment ago may be out of date) ---
+
+    def test_the_save_rechecks_the_status(self):
+        # Marked in another tab after this page loaded: the page check passes, the UPDATE must still refuse.
+        self.run_sql("UPDATE sessions SET status = 'completed' WHERE id = ?", (self.session_id,))
+        with patch("app.mark_allowed", return_value=True):
+            self.assertEqual(self.mark("missed").status_code, 400)
+        self.assertEqual(self.status(), "completed")
+
+    def test_the_save_rechecks_the_end_time(self):
+        with patch("app.mark_allowed", return_value=True):
+            self.assertEqual(self.mark(when=self.END - timedelta(seconds=1)).status_code, 400)
+        self.assertEqual(self.status(), "upcoming")
+
+    def test_the_save_rechecks_the_window(self):
+        with patch("app.mark_allowed", return_value=True):
+            self.assertEqual(self.mark(when=self.END + timedelta(days=MARK_WINDOW_DAYS)).status_code, 400)
+        self.assertEqual(self.status(), "upcoming")
+
+    def test_the_save_rechecks_the_tutor(self):
+        # Even if the lookup were fooled into returning Ada's session for Ben, the UPDATE names the tutor.
+        con = sqlite3.connect(app.config["DATABASE"])
+        con.row_factory = sqlite3.Row
+        row = con.execute("SELECT * FROM sessions WHERE id = ?", (self.session_id,)).fetchone()
+        con.close()
+        with patch("app.own_session_for_link", return_value=row):
+            self.assertEqual(self.mark(email="ben@example.edu").status_code, 400)
+        self.assertEqual(self.status(), "upcoming")
+
+
+class TestMarkingDatabaseRules(TutorViewTestCase):
+    """The two triggers in schema.sql that guard marks no matter which page or script makes the change."""
+
+    def setUp(self):
+        super().setUp()
+        self.session_id = self.booked()
+
+    def set_status(self, status):
+        self.run_sql("UPDATE sessions SET status = ? WHERE id = ?", (status, self.session_id))
+
+    def cancel(self):
+        self.run_sql(
+            "UPDATE sessions SET status = 'cancelled', cancelled_by = 'admin', cancelled_by_user = 6, cancelled_at = ? "
+            "WHERE id = ?", (at(), self.session_id),
+        )
+
+    def test_a_marked_session_cannot_be_cancelled(self):
+        for status in MARK_LABELS:
+            with self.subTest(status=status):
+                self.set_status(status)
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be cancelled"):
+                    self.cancel()
+                self.assertEqual(self.db_value("SELECT status FROM sessions WHERE id = ?", (self.session_id,)), status)
+
+    def test_a_cancelled_session_cannot_be_marked(self):
+        self.cancel()
+        for status in MARK_LABELS:
+            with self.subTest(status=status):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "Only an upcoming session"):
+                    self.set_status(status)
+
+    def test_an_admin_can_switch_between_completed_and_missed(self):
+        # Kept open on purpose for the admin fix in milestone 8.
+        self.set_status("completed")
+        self.set_status("missed")
+        self.set_status("completed")
+        self.assertEqual(self.db_value("SELECT status FROM sessions WHERE id = ?", (self.session_id,)), "completed")
+
+    def test_an_upcoming_session_can_still_be_cancelled(self):
+        self.cancel()
+        self.assertEqual(self.db_value("SELECT status FROM sessions WHERE id = ?", (self.session_id,)), "cancelled")

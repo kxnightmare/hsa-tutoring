@@ -64,6 +64,18 @@ class DashboardTestCase(BookingTestCase):
         )
         return self.db_value("SELECT max(id) FROM sessions")
 
+    def add_cancelled_session(self, start, side="admin", user_id=6, student_id=1, purchase_id=1, minutes=60, tutor_id=8):
+        """Add a session that was cancelled before it took place, straight to the database. Returns its id.
+        The row is added in its final state (the same row cancel_as leaves behind) because only an upcoming
+        session can be cancelled, and an upcoming session at the 2030 test time would need open slots."""
+        self.run_sql(
+            "INSERT INTO sessions (tutor_id, student_id, purchase_id, booked_by, start_at, minutes, end_at, type, status, "
+            "cancelled_by, cancelled_by_user, cancelled_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+' || ? || ' minutes'), 'online', 'cancelled', ?, ?, ?)",
+            (tutor_id, student_id, purchase_id, student_id, start, minutes, start, minutes, side, user_id, at()),
+        )
+        return self.db_value("SELECT max(id) FROM sessions")
+
     def cancel_as(self, session_id, side, user_id):
         """Mark a session cancelled straight in the database, by one side and account."""
         self.run_sql(
@@ -359,8 +371,7 @@ class TestHistory(DashboardTestCase):
 
     def test_cancelled_sessions_are_not_past_and_past_are_not_cancelled(self):
         done = self.add_session(at(days=-3), "completed")
-        gone = self.add_session(at(days=-4), "completed")
-        self.cancel_as(gone, "admin", 6)
+        gone = self.add_cancelled_session(at(days=-4))  # cancelled by an admin
         html = self.dashboard()
         self.assertEqual(self.session_links(dashboard_section(html, "past")), [str(done)])
         self.assertEqual(self.session_links(dashboard_section(html, "cancelled")), [str(gone)])
@@ -368,12 +379,11 @@ class TestHistory(DashboardTestCase):
     def test_who_cancelled_shows_the_side_not_the_person(self):
         family = self.booked(slot="S1")
         tutor = self.booked(slot="S7")
-        hsa = self.add_session(at(days=-5), "completed")
+        hsa = self.add_cancelled_session(at(days=-5))  # cancelled by an admin
         # Rob (Sam's parent) cancels from his own login.
         client = self.browser("rob@example.edu")
         client.post(f"/students/1/sessions/{family}/cancel", data={"csrf_token": self.page_token(client, "/account")})
         self.cancel_as(tutor, "tutor", 8)
-        self.cancel_as(hsa, "admin", 6)
         cancelled = dashboard_section(self.dashboard(), "cancelled")
         self.assertEqual(self.session_links(cancelled), [str(tutor), str(family), str(hsa)])
         self.assertIn("Cancelled by the family", cancelled)
@@ -386,8 +396,7 @@ class TestHistory(DashboardTestCase):
 
     def test_only_this_students_history(self):
         self.add_session(at(days=-3), "completed", student_id=5, purchase_id=3)  # Maya's
-        maya_gone = self.add_session(at(days=-4), "completed", student_id=5, purchase_id=3)
-        self.cancel_as(maya_gone, "admin", 6)
+        self.add_cancelled_session(at(days=-4), student_id=5, purchase_id=3)  # Maya's, cancelled by an admin
         html = self.dashboard()
         self.assertIn("No past sessions yet.", html)
         self.assertIn("No cancelled sessions.", html)
@@ -405,9 +414,7 @@ class TestHistory(DashboardTestCase):
         self.assertNotIn("Showing the last", dashboard_section(self.dashboard(), "past"))
 
     def test_only_the_newest_20_cancelled_sessions(self):
-        ids = [self.add_session(at(days=-day), minutes=15) for day in range(1, 22)]
-        for session_id in ids:
-            self.cancel_as(session_id, "admin", 6)
+        ids = [self.add_cancelled_session(at(days=-day), minutes=15) for day in range(1, 22)]  # all by an admin
         cancelled = dashboard_section(self.dashboard(), "cancelled")
         self.assertEqual(self.session_links(cancelled), [str(i) for i in ids[:20]])
         self.assertIn("Showing the last 20.", cancelled)
@@ -471,8 +478,7 @@ class TestMyTutors(DashboardTestCase):
         self.assertEqual(self.section().count("Ada L"), 1)
 
     def test_cancelled_only_tutors_are_left_out(self):
-        gone = self.add_session(at(days=-3), tutor_id=9)
-        self.cancel_as(gone, "admin", 6)
+        self.add_cancelled_session(at(days=-3), tutor_id=9)  # cancelled by an admin
         self.add_session(at(days=-5))
         section = self.section()
         self.assertEqual(self.section().count("<li>"), 1)
