@@ -1,0 +1,76 @@
+{#
+  tutor_home.html: the logged-in tutor's own page (milestone 7).
+  Receives: profile_status ('public', 'hidden', 'pending', or 'rejected'),
+            upcoming (each with id, start_at, minutes, type, location, has_link, can_cancel, student_first, student_last),
+            to_mark (ended sessions waiting for a mark: id, start_at, minutes, student_first, student_last),
+            mark_labels (outcome word to label), and mark_window_days.
+  Only the tutor's own sessions ever reach this page (see tutor_home in app.py).
+#}
+{% extends "layout.html" %}
+
+{% block title %}My schedule | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>My schedule</h1>
+
+    {# One line on whether families can find this profile. #}
+    <p class="muted">
+        {% if profile_status == "public" %}
+            Profile: public in the tutor directory.
+        {% elif profile_status == "hidden" %}
+            Profile: approved, but hidden from the tutor directory.
+        {% elif profile_status == "rejected" %}
+            Profile: not approved. Contact HSA with questions.
+        {% else %}
+            Profile: waiting for HSA approval.
+        {% endif %}
+    </p>
+
+    {# Where tutors add and remove the hours families can book (milestone 7, step 4). #}
+    <p><a href="{{ url_for('tutor_times') }}">Manage open times</a></p>
+
+    {# To mark: shown only when something is waiting, so the page stays short on most days. #}
+    {% if to_mark %}
+        <h2 id="to-mark">To mark</h2>
+        <p class="muted">Sessions that ended in the last {{ mark_window_days }} days. A mark is final.</p>
+        <ul class="session-list">
+            {% for item in to_mark %}
+                <li>
+                    {{ item.start_at | boston_time }}
+                    with {{ item.student_first }} {{ item.student_last }}
+                    <span class="muted">· {{ item.minutes | minutes_label }}</span>
+                    {# Each link opens a confirm page; nothing is saved until that page's button is pressed. #}
+                    {% for outcome, label in mark_labels.items() %}
+                        <a class="child-action" href="{{ url_for('mark_session', session_id=item.id, outcome=outcome) }}">{{ label }}</a>
+                    {% endfor %}
+                </li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+
+    <h2 id="upcoming">Upcoming sessions</h2>
+    {% if upcoming %}
+        <ul class="session-list">
+            {% for item in upcoming %}
+                <li>
+                    {{ item.start_at | boston_time }}
+                    with {{ item.student_first }} {{ item.student_last }}
+                    <span class="muted">· {{ item.minutes | minutes_label }}</span>
+                    {% if item.type == "online" %}
+                        <span class="muted">· Online, {% if item.has_link %}link added{% else %}no link yet{% endif %}</span>
+                        {# The link page checks again that this session belongs to the logged-in tutor. #}
+                        <a class="child-action" href="{{ url_for('session_link', session_id=item.id) }}">{% if item.has_link %}Change link{% else %}Add link{% endif %}</a>
+                    {% else %}
+                        <span class="muted">· In person: {{ item.location }}</span>
+                    {% endif %}
+                    {# Cancel shows only while the session is 24 or more hours away; the page checks again. #}
+                    {% if item.can_cancel %}
+                        <a class="child-action" href="{{ url_for('tutor_cancel_session', session_id=item.id) }}">Cancel</a>
+                    {% endif %}
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>No upcoming sessions.</p>
+    {% endif %}
+{% endblock %}

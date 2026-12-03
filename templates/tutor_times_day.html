@@ -1,0 +1,55 @@
+{#
+  tutor_times_day.html: one day of a tutor's open times as one-hour boxes (milestone 7, Budom's decisions).
+  Checked means open. Open hours start checked; booked hours are checked and locked; unchecked hours are not
+  offered. One Save adds the newly checked hours and removes the unchecked ones.
+  Receives: day_label ('Tuesday, December 9'), day_text (YYYY-MM-DD, for the form address),
+            boxes (hours that have not started: hour, label, status 'open', 'booked', or None),
+            has_profile, error (a message, or None), and no_profile_message.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Open times, {{ day_label }} | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Open times</h1>
+    <p class="muted">{{ day_label }} (Boston time). Each box is one hour.</p>
+
+    {% if error %}
+        <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+
+    {% if not has_profile %}
+        {% if not error %}
+            <p class="form-error" role="alert">{{ no_profile_message }}</p>
+        {% endif %}
+    {% elif not boxes %}
+        <p>The hours for this day have already started or passed.</p>
+    {% else %}
+        <form method="post" action="{{ url_for('tutor_times_day', day_text=day_text) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <fieldset>
+                <legend>Open hours</legend>
+                {% for box in boxes %}
+                    <div>
+                        {% if box.status == "booked" %}
+                            {# Disabled boxes are never sent with the form, so a booked hour can't be removed here. #}
+                            <input type="checkbox" id="hour-{{ box.hour }}" checked disabled>
+                            <label for="hour-{{ box.hour }}">{{ box.label }} <span class="muted">· booked (cancel the session to free it)</span></label>
+                        {% else %}
+                            <input type="checkbox" id="hour-{{ box.hour }}" name="hours" value="{{ box.hour }}"
+                                   {%- if box.status == "open" %} checked{% endif %}>
+                            <label for="hour-{{ box.hour }}">{{ box.label }}</label>
+                            {# Remembers which hours were open when the page loaded (see tutor_times_day in app.py). #}
+                            {% if box.status == "open" %}
+                                <input type="hidden" name="was_open" value="{{ box.hour }}">
+                            {% endif %}
+                        {% endif %}
+                    </div>
+                {% endfor %}
+            </fieldset>
+            <button type="submit">Save</button>
+        </form>
+    {% endif %}
+
+    <p class="muted"><a href="{{ url_for('tutor_times') }}">All days</a> · <a href="{{ url_for('tutor_home') }}">Back to my schedule</a></p>
+{% endblock %}

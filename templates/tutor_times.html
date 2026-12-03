@@ -1,0 +1,36 @@
+{#
+  tutor_times.html: the next few weeks of a tutor's open times, one line per Boston day (milestone 7).
+  Receives: days (each with date as YYYY-MM-DD, label like 'Tue, Dec 9', open and booked counts),
+            has_profile (False until HSA creates the tutor profile), no_profile_message, and days_ahead.
+  Each day links to its own page, where hours are added and removed.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Open times | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Open times</h1>
+
+    {% if not has_profile %}
+        <p class="form-error" role="alert">{{ no_profile_message }}</p>
+    {% else %}
+        <p class="muted">The next {{ days_ahead }} days, in Boston time. Pick a day to add or remove one-hour times.</p>
+        <ul class="session-list" id="days">
+            {% for day in days %}
+                <li>
+                    <a href="{{ url_for('tutor_times_day', day_text=day.date) }}">{{ day.label }}</a>
+                    {# Counts only, so the list stays short; the day page shows each hour. #}
+                    <span class="muted">
+                        {% if day.open or day.booked %}
+                            · {{ day.open }} open, {{ day.booked }} booked
+                        {% else %}
+                            · no times
+                        {% endif %}
+                    </span>
+                </li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+
+    <p class="muted"><a href="{{ url_for('tutor_home') }}">Back to my schedule</a></p>
+{% endblock %}

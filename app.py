@@ -16,6 +16,9 @@ from datetime import datetime, timedelta, timezone
 # wraps keeps a decorated page function's real name, so url_for("account") still finds it after wrapping.
 from functools import wraps
 
+# urlsplit breaks a web address into its parts (scheme, host, path), so a meeting link can be checked piece by piece.
+from urllib.parse import urlsplit
+
 # ZoneInfo knows Boston's time zone rules, including daylight saving time (built into Python).
 from zoneinfo import ZoneInfo
 
@@ -802,10 +805,12 @@ def start_logged_in_session(user_id, remember):
 def landing_page(user):
     """Where someone goes right after logging in, when no safe "next" page was given."""
     # Students and parents land on the dashboard (Marcus's decision, milestone 6). /dashboard sends a student
-    # to their own page and a parent to the child chooser. Tutors and admins go home until their own
-    # pages exist (milestones 7 and 8).
+    # to their own page and a parent to the child chooser. Tutors land on their own schedule (Budom's decision,
+    # milestone 7). Admins go home until the admin pages exist (milestone 8).
     if user["role"] in ("student", "parent"):
         return url_for("my_dashboard")
+    if user["role"] == "tutor":
+        return url_for("tutor_home")
     return url_for("index")
 
 
@@ -2684,8 +2689,11 @@ def my_dashboard():
         # Zero or several children: a short list (zero shows how to add or link a child).
         return render_template("choose_dashboard.html", children=children)
 
-    # Tutors and admins have no student dashboard of their own. Admins open a student's dashboard by its
-    # address (a student picker comes with the admin pages in milestone 8); tutors get their own view in milestone 7.
+    # Tutors have their own schedule page instead (milestone 7).
+    if role == "tutor":
+        return redirect(url_for("tutor_home"))
+    # Admins have no student dashboard of their own. They open a student's dashboard by its address
+    # (a student picker comes with the admin pages in milestone 8).
     return redirect(url_for("index"))
 
 
@@ -2807,3 +2815,546 @@ def student_dashboard(student_id):
         join_opens_minutes=JOIN_OPENS_MINUTES, past=past, cancelled=cancelled, past_labels=PAST_LABELS,
         cancelled_by_labels=CANCELLED_BY_LABELS, history_limit=DASHBOARD_HISTORY_LIMIT, my_tutors=my_tutors,
     )
+
+
+# ============================================================
+# Tutor view (milestone 7, Budom's decisions)
+#   /tutor    the logged-in tutor's upcoming sessions and profile status
+# Tutors only ever see their OWN sessions and slots: every query here is limited to tutor_id = the logged-in
+# tutor, and any page about one session or slot checks it belongs to them (404 otherwise), so changing a
+# number in the address never shows another tutor's data.
+# ============================================================
+
+# The profile status line at the top of the tutor's page, in plain words.
+def tutor_profile_status(profile):
+    """'public', 'hidden', or 'pending' (or 'rejected'), from the tutor's own profile row."""
+    if profile["approval_status"] != "approved":
+        return profile["approval_status"]
+    return "public" if profile["searchable"] else "hidden"
+
+
+@app.route("/tutor")
+@role_required("tutor")
+def tutor_home():
+    tutor_id = g.user["id"]
+
+    # The tutor's own profile settings, only the two columns the status line needs.
+    profile = db.query(
+        "SELECT approval_status, searchable FROM tutor_profiles WHERE user_id = ?", (tutor_id,), one=True
+    )
+
+    # Upcoming: this tutor's sessions that are not cancelled and not finished yet, soonest first. A running
+    # session stays until it ends. Student names only (Budom's decision): no emails or phone numbers, since many
+    # students are minors and messaging comes in milestone 9.
+    upcoming = db.query(
+        """
+        SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.type, sessions.location,
+               sessions.meeting_link IS NOT NULL AS has_link,
+               sessions.start_at >= ? AS can_cancel,
+               students.first_name AS student_first, students.last_name AS student_last
+        FROM sessions
+        JOIN users AS students ON students.id = sessions.student_id
+        WHERE sessions.tutor_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
+        ORDER BY sessions.start_at, sessions.id
+        """,
+        # can_cancel uses the same cutoff as tutor_cancel_allowed, so the Cancel link only shows when it will work.
+        (tutor_cancel_cutoff(), tutor_id, utc_now().strftime(UTC_FORMAT)),
+    )
+
+    # To mark: this tutor's sessions that have ended within the last MARK_WINDOW_DAYS days and are still
+    # 'upcoming' (not marked yet). Oldest first, because those are the closest to leaving the list.
+    # mark_window_start gives the same window mark_allowed uses, so the list and the save always agree.
+    now_text = utc_now().strftime(UTC_FORMAT)
+    to_mark = db.query(
+        """
+        SELECT sessions.id, sessions.start_at, sessions.minutes,
+               students.first_name AS student_first, students.last_name AS student_last
+        FROM sessions
+        JOIN users AS students ON students.id = sessions.student_id
+        WHERE sessions.tutor_id = ? AND sessions.status = 'upcoming' AND sessions.end_at <= ? AND sessions.end_at > ?
+        ORDER BY sessions.end_at, sessions.id
+        """,
+        (tutor_id, now_text, mark_window_start()),
+    )
+
+    return render_template(
+        "tutor_home.html",
+        profile_status=tutor_profile_status(profile) if profile else "pending",
+        upcoming=upcoming,
+        to_mark=to_mark,
+        mark_labels=MARK_LABELS,
+        mark_window_days=MARK_WINDOW_DAYS,
+    )
+
+
+# ============================================================
+# Meeting links (milestone 7, Budom's decisions)
+#   /tutor/sessions/<id>/link    the tutor adds, changes, or removes the link for one of their own online sessions
+# Allowed any time before the session ends, for upcoming online sessions only. The link is what makes the
+# family's Join button work (milestone 6).
+# ============================================================
+
+# The database allows links up to 500 characters (sessions.meeting_link).
+MAX_MEETING_LINK_LENGTH = 500
+
+LINK_NOT_ALLOWED_ERROR = "Links can only be added to upcoming online sessions that have not ended."
+
+
+def meeting_link_problem(link):
+    """A friendly message if a meeting link cannot be saved, or None if it is fine. An empty link is fine
+    (it removes the link), so the caller handles that case first.
+
+    The database already insists on https:// and no spaces. This adds checks a browser cares about:
+    a real host name, and no "name@" part before the host. In https://zoom.example.com@evil.example everything before
+    the @ is just a user name, so a browser goes to evil.example: a common phishing trick.
+    """
+    if len(link) > MAX_MEETING_LINK_LENGTH:
+        return f"Keep the link under {MAX_MEETING_LINK_LENGTH} characters."
+    if has_hidden_characters(link) or " " in link:
+        return "The link can't contain spaces, tabs, or line breaks."
+    # A backslash is read differently by different browsers, so it is never allowed.
+    if "\\" in link:
+        return "The link can't contain a backslash."
+    parts = urlsplit(link)
+    # Lowercase https only, so the database's https:// check and this one always agree.
+    if not link.startswith("https://") or parts.scheme != "https":
+        return "The link must start with https://"
+    if "@" in parts.netloc:
+        return "The link can't contain @ before the site name."
+    # hostname is the site name without any port, like zoom.example.com. It must exist and contain a dot.
+    if not parts.hostname or "." not in parts.hostname:
+        return "Enter a full meeting link, like https://meet.google.com/abc-defg-hij"
+    return None
+
+
+def own_tutor_session(session_id):
+    """The logged-in tutor's own session with what the link, mark, and cancel pages need, or None if it is not theirs.
+
+    tutor_id = the logged-in tutor is part of the lookup, so another tutor's session is never found (404).
+    """
+    if session_id > SQLITE_MAX_INTEGER:
+        return None
+    return db.query(
+        """
+        SELECT sessions.id, sessions.start_at, sessions.end_at, sessions.minutes, sessions.type, sessions.status,
+               sessions.meeting_link, students.first_name AS student_first, students.last_name AS student_last
+        FROM sessions
+        JOIN users AS students ON students.id = sessions.student_id
+        WHERE sessions.id = ? AND sessions.tutor_id = ?
+        """,
+        (session_id, g.user["id"]),
+        one=True,
+    )
+
+
+def link_allowed(session_row):
+    """True while a link can still be added: an upcoming online session that has not ended (Budom's decision)."""
+    return (
+        session_row["type"] == "online"
+        and session_row["status"] == "upcoming"
+        and session_row["end_at"] > utc_now().strftime(UTC_FORMAT)
+    )
+
+
+@app.route("/tutor/sessions/<int:session_id>/link", methods=["GET", "POST"])
+@role_required("tutor")
+def session_link(session_id):
+    booked = own_tutor_session(session_id)
+    if booked is None:
+        abort(404)
+
+    allowed = link_allowed(booked)
+
+    def show(error=None, typed=None, status=200):
+        # typed: what the tutor just typed, shown again after a mistake so it does not have to be retyped.
+        return render_template(
+            "tutor_link.html", session_row=booked, allowed=allowed, error=error,
+            value=(booked["meeting_link"] or "") if typed is None else typed,
+            not_allowed_message=LINK_NOT_ALLOWED_ERROR,
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if not allowed:
+        # Checked again on submit: the session may have ended (or been cancelled) while the form was open.
+        return show(status=400)
+
+    # .strip() removes spaces copied by accident at either end. An empty box removes the link.
+    link = request.form.get("meeting_link", "").strip()
+    if link:
+        problem = meeting_link_problem(link)
+        if problem:
+            return show(problem, link, 400)
+
+    # tutor_id, status, type, and end time are all checked again inside the UPDATE, so a session that changed a
+    # moment ago is never updated. rowcount says whether it really happened.
+    with db.transaction() as con:
+        changed = con.execute(
+            """
+            UPDATE sessions SET meeting_link = ?
+            WHERE id = ? AND tutor_id = ? AND status = 'upcoming' AND type = 'online' AND end_at > ?
+            """,
+            (link or None, session_id, g.user["id"], utc_now().strftime(UTC_FORMAT)),
+        ).rowcount
+    if changed != 1:
+        allowed = False
+        return show(status=400)
+
+    flash("Link saved." if link else "Link removed.")
+    return redirect(url_for("tutor_home"))
+
+
+# ============================================================
+# Marking sessions (milestone 7, Budom's decisions)
+#   /tutor/sessions/<id>/mark/<outcome>    GET shows a confirm page, POST saves the mark
+# A tutor marks their own session Completed or Missed after it ends, within MARK_WINDOW_DAYS days.
+# A mark is final for the tutor; an admin fixes a wrong one (milestone 8).
+# A Missed session keeps its hours: marking never gives minutes back (decision 4).
+# The database adds two guards of its own (schema.sql): only an 'upcoming' session can be marked, and a
+# marked session can never be cancelled. The time rules live here, because the app's clock (utc_now) is the
+# one tests can set.
+# ============================================================
+
+# How long after a session ends the tutor can still mark it (Budom's decision).
+MARK_WINDOW_DAYS = 7
+
+# The two marks a tutor can choose, as stored in sessions.status and as shown on the page.
+# Any other word in the address is a 404, so the address can never set another status (like 'cancelled').
+MARK_LABELS = {"completed": "Completed", "missed": "Missed"}
+
+MARK_NOT_ALLOWED_ERROR = (
+    f"Only sessions that ended in the last {MARK_WINDOW_DAYS} days and are not marked yet can be marked here. "
+    "Contact HSA to fix an older session or a wrong mark."
+)
+
+
+def mark_window_start():
+    """The oldest end time that can still be marked, as UTC text: a session must end AFTER this moment."""
+    return (utc_now() - timedelta(days=MARK_WINDOW_DAYS)).strftime(UTC_FORMAT)
+
+
+def mark_allowed(session_row):
+    """True while the tutor can mark this session: still 'upcoming' (never marked or cancelled),
+    already ended, and ended less than MARK_WINDOW_DAYS days ago."""
+    return (
+        session_row["status"] == "upcoming"
+        and session_row["end_at"] <= utc_now().strftime(UTC_FORMAT)
+        and session_row["end_at"] > mark_window_start()
+    )
+
+
+@app.route("/tutor/sessions/<int:session_id>/mark/<outcome>", methods=["GET", "POST"])
+@role_required("tutor")
+def mark_session(session_id, outcome):
+    # An unknown outcome and another tutor's session both get the same plain 404.
+    if outcome not in MARK_LABELS:
+        abort(404)
+    # The shared lookup for the tutor's own session: tutor_id = the logged-in tutor is part of it.
+    booked = own_tutor_session(session_id)
+    if booked is None:
+        abort(404)
+
+    allowed = mark_allowed(booked)
+
+    def show(status=200):
+        return render_template(
+            "tutor_mark.html", session_row=booked, allowed=allowed, outcome=outcome,
+            label=MARK_LABELS[outcome], not_allowed_message=MARK_NOT_ALLOWED_ERROR,
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if not allowed:
+        # Checked again on submit: the session may have been marked, cancelled, or left the window meanwhile.
+        return show(400)
+
+    # Every rule is repeated inside the UPDATE (own session, still upcoming, ended, inside the window), so a
+    # double click or a second open tab can never mark the same session twice. rowcount says if it happened.
+    with db.transaction() as con:
+        changed = con.execute(
+            """
+            UPDATE sessions SET status = ?
+            WHERE id = ? AND tutor_id = ? AND status = 'upcoming' AND end_at <= ? AND end_at > ?
+            """,
+            (outcome, session_id, g.user["id"], utc_now().strftime(UTC_FORMAT), mark_window_start()),
+        ).rowcount
+    if changed != 1:
+        allowed = False
+        return show(400)
+
+    flash(f"Marked {MARK_LABELS[outcome]}.")
+    return redirect(url_for("tutor_home"))
+
+
+# ============================================================
+# Tutor cancelling (milestone 7, Budom's decisions)
+#   /tutor/sessions/<id>/cancel    GET shows a confirm page, POST cancels
+# A tutor can cancel their own upcoming session up to TUTOR_CANCEL_CUTOFF_HOURS before it starts. The minutes go
+# back to the family's package (the sessions_after_cancel trigger does that), the session is labeled 'tutor', and
+# the freed hour is taken off the tutor's calendar instead of reopening, so no other family books a time the tutor
+# just said they cannot do. The tutor can add the hour back when managing open times (step 4).
+# No reason is asked for: families see "Cancelled by the tutor" (milestone 6), and messaging comes in milestone 9.
+# ============================================================
+
+# Budom's decision 5: the same 24-hour line families have. Kept as its own number so either side can change alone.
+TUTOR_CANCEL_CUTOFF_HOURS = 24
+
+TUTOR_CANCEL_TOO_LATE_ERROR = (
+    f"This session starts in less than {TUTOR_CANCEL_CUTOFF_HOURS} hours, so it can't be cancelled here. Contact HSA."
+)
+
+
+def tutor_cancel_cutoff():
+    """The earliest start time a tutor can still cancel, as UTC text: TUTOR_CANCEL_CUTOFF_HOURS from now."""
+    return (utc_now() + timedelta(hours=TUTOR_CANCEL_CUTOFF_HOURS)).strftime(UTC_FORMAT)
+
+
+def tutor_cancel_allowed(session_row):
+    """True while the tutor can cancel: still upcoming and starting at least TUTOR_CANCEL_CUTOFF_HOURS from now."""
+    return session_row["status"] == "upcoming" and session_row["start_at"] >= tutor_cancel_cutoff()
+
+
+@app.route("/tutor/sessions/<int:session_id>/cancel", methods=["GET", "POST"])
+@role_required("tutor")
+def tutor_cancel_session(session_id):
+    booked = own_tutor_session(session_id)
+    if booked is None:
+        abort(404)
+
+    allowed = tutor_cancel_allowed(booked)
+    error = None
+    if not allowed:
+        error = CANCEL_NOT_UPCOMING_ERROR if booked["status"] != "upcoming" else TUTOR_CANCEL_TOO_LATE_ERROR
+
+    def show(message, status=200):
+        # The same confirm page families and parents use; only the words differ.
+        length = minutes_label(booked["minutes"])
+        return render_template(
+            "unlink_confirm.html",
+            heading=f"Cancel the session with {booked['student_first']} {booked['student_last']}?",
+            explanation=(
+                f"{boston_time(booked['start_at'])} (Boston time), {length}. "
+                f"The {length} go back to the family's package, and this time comes off the calendar."
+            ),
+            allowed=allowed, error=message, button="Cancel session",
+            action=url_for("tutor_cancel_session", session_id=session_id),
+        ), status
+
+    if request.method == "GET":
+        return show(error)
+    if not allowed:
+        # Checked again on submit: the confirm page may have been open past the 24-hour line.
+        return show(error, 400)
+
+    # Every rule is repeated inside the UPDATE (own session, still upcoming, 24 hours away), so a double click,
+    # a second tab, or a page left open past the line never cancels. The database also checks that the account
+    # cancelling as 'tutor' is this session's tutor (sessions_who_can_cancel).
+    with db.transaction() as con:
+        changed = con.execute(
+            """
+            UPDATE sessions SET status = 'cancelled', cancelled_by = 'tutor', cancelled_by_user = ?, cancelled_at = ?
+            WHERE id = ? AND tutor_id = ? AND status = 'upcoming' AND start_at >= ?
+            """,
+            (g.user["id"], utc_now().strftime(UTC_FORMAT), session_id, g.user["id"], tutor_cancel_cutoff()),
+        ).rowcount
+        if changed == 1:
+            # The cancel trigger just reopened this session's hours. Take them off the calendar instead.
+            # Only 'open' hours that overlap this session: a slot still covered by another live session stays booked.
+            con.execute(
+                """
+                UPDATE availability_slots SET status = 'removed'
+                WHERE tutor_id = ? AND status = 'open' AND start_at < ? AND end_at > ?
+                """,
+                (g.user["id"], booked["end_at"], booked["start_at"]),
+            )
+    if changed != 1:
+        allowed = False
+        latest = own_tutor_session(session_id)
+        return show(CANCEL_NOT_UPCOMING_ERROR if latest["status"] != "upcoming" else TUTOR_CANCEL_TOO_LATE_ERROR, 400)
+
+    flash("Cancelled. The hours went back to the family, and the time came off the calendar.")
+    return redirect(url_for("tutor_home"))
+
+
+# ============================================================
+# Open times (milestone 7, Budom's decisions 6 and 7)
+#   /tutor/times           the next OPEN_TIMES_DAYS days in Boston time, each linking to its own page
+#   /tutor/times/<date>    one day as one-hour boxes: checked means open. One Save adds and removes.
+# Open hours can be removed any time; booked hours are locked (cancel the session instead); hours that have
+# already started are hidden. Each hour is one availability_slots row, stored in UTC.
+# ============================================================
+
+# How far ahead a tutor can add open times: today plus the next 27 days, in Boston time (Budom's decision 6).
+OPEN_TIMES_DAYS = 28
+
+# The Boston start times that get a box: 7 AM up to 10 PM (the last hour ends at 11 PM). Budom's decision.
+# These hours exist exactly once on every day, including the two daylight-saving change days
+# (the skipped or repeated hour is always between 1 and 3 AM).
+OPEN_TIME_HOURS = range(7, 23)
+
+OPEN_TIMES_NO_PROFILE_ERROR = "Open times can be added once HSA has set up a tutor profile. Contact HSA."
+OPEN_TIMES_BAD_FORM_ERROR = "Something in the form was not recognized, so nothing was saved. Try again."
+
+
+def boston_today():
+    """Today's date in Boston (not UTC: at 9 PM in Boston it is already tomorrow in UTC)."""
+    return utc_now().astimezone(BOSTON).date()
+
+
+def open_times_days():
+    """The dates a tutor can manage, today first."""
+    today = boston_today()
+    return [today + timedelta(days=offset) for offset in range(OPEN_TIMES_DAYS)]
+
+
+def hour_start_utc(day, hour):
+    """The stored UTC text for `hour`:00 Boston time on `day`. ZoneInfo picks the right offset for that date."""
+    return datetime(day.year, day.month, day.day, hour, tzinfo=BOSTON).astimezone(timezone.utc).strftime(UTC_FORMAT)
+
+
+def hour_label(hour):
+    """7 -> '7:00 AM', 16 -> '4:00 PM'. lstrip("0") turns "04" into "4" (avoids %-I, which only works on a Mac)."""
+    return datetime(2000, 1, 1, hour).strftime("%I:00 %p").lstrip("0")
+
+
+def tutor_has_profile(tutor_id):
+    """True if HSA has created this tutor's profile row. Slots belong to a profile, so none can exist without it."""
+    return db.query("SELECT 1 FROM tutor_profiles WHERE user_id = ?", (tutor_id,), one=True) is not None
+
+
+def day_boxes(tutor_id, day):
+    """The day's boxes that have not started yet, in order. Each is a dict:
+    hour (7 to 22), label ('4:00 PM'), start_at (UTC text), and status: 'open', 'booked', or None (not offered).
+    A 'removed' row counts as None: the tutor can offer that hour again."""
+    now_text = utc_now().strftime(UTC_FORMAT)
+    starts = [(hour, hour_start_utc(day, hour)) for hour in OPEN_TIME_HOURS]
+    # Hours that have already started are hidden (Budom's decision 7).
+    starts = [(hour, start) for hour, start in starts if start > now_text]
+    if not starts:
+        return []
+    # One query for the whole day, limited to this tutor. The partial unique index means at most one
+    # open-or-booked row per hour.
+    rows = db.query(
+        """
+        SELECT start_at, status FROM availability_slots
+        WHERE tutor_id = ? AND status IN ('open', 'booked') AND start_at >= ? AND start_at <= ?
+        """,
+        (tutor_id, starts[0][1], starts[-1][1]),
+    )
+    status_by_start = {row["start_at"]: row["status"] for row in rows}
+    return [
+        {"hour": hour, "label": hour_label(hour), "start_at": start, "status": status_by_start.get(start)}
+        for hour, start in starts
+    ]
+
+
+@app.route("/tutor/times")
+@role_required("tutor")
+def tutor_times():
+    tutor_id = g.user["id"]
+    days = open_times_days()
+    has_profile = tutor_has_profile(tutor_id)
+
+    # Count open and booked hours per Boston day, from now to the end of the last day.
+    counts = {}
+    if has_profile:
+        window_end = hour_start_utc(days[-1] + timedelta(days=1), 0)
+        rows = db.query(
+            """
+            SELECT start_at, status FROM availability_slots
+            WHERE tutor_id = ? AND status IN ('open', 'booked') AND start_at > ? AND start_at < ?
+            ORDER BY start_at
+            """,
+            (tutor_id, utc_now().strftime(UTC_FORMAT), window_end),
+        )
+        for row in rows:
+            # Group by the Boston date, after converting (late evening in Boston is the next day in UTC).
+            local_day = datetime.strptime(row["start_at"], UTC_FORMAT).replace(tzinfo=timezone.utc).astimezone(BOSTON).date()
+            day_counts = counts.setdefault(local_day, {"open": 0, "booked": 0})
+            day_counts[row["status"]] += 1
+
+    listed = [
+        {"date": day.isoformat(), "label": day.strftime(f"%a, %b {day.day}"),
+         "open": counts.get(day, {}).get("open", 0), "booked": counts.get(day, {}).get("booked", 0)}
+        for day in days
+    ]
+    return render_template(
+        "tutor_times.html", days=listed, has_profile=has_profile,
+        no_profile_message=OPEN_TIMES_NO_PROFILE_ERROR, days_ahead=OPEN_TIMES_DAYS,
+    )
+
+
+@app.route("/tutor/times/<day_text>", methods=["GET", "POST"])
+@role_required("tutor")
+def tutor_times_day(day_text):
+    tutor_id = g.user["id"]
+
+    # The date must be written exactly as YYYY-MM-DD and be one of the days on the list; anything else is a 404.
+    # Comparing with isoformat() rejects lookalikes such as 2026-1-5 that strptime would also accept.
+    try:
+        day = datetime.strptime(day_text, "%Y-%m-%d").date()
+    except ValueError:
+        abort(404)
+    if day.isoformat() != day_text or day not in open_times_days():
+        abort(404)
+
+    has_profile = tutor_has_profile(tutor_id)
+    boxes = day_boxes(tutor_id, day) if has_profile else []
+
+    def show(error=None, status=200):
+        return render_template(
+            "tutor_times_day.html", day_label=day.strftime(f"%A, %B {day.day}"), day_text=day_text, boxes=boxes,
+            has_profile=has_profile, error=error, no_profile_message=OPEN_TIMES_NO_PROFILE_ERROR,
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if not has_profile:
+        return show(OPEN_TIMES_NO_PROFILE_ERROR, 400)
+
+    # hours: the boxes checked now. was_open: the hours that were open when the page loaded.
+    # Only an hour that was open at load and is unchecked now gets removed, so saving an old copy of the page
+    # never removes an hour added somewhere else in the meantime.
+    chosen = request.form.getlist("hours")
+    was_open = request.form.getlist("was_open")
+    allowed_values = {str(hour) for hour in OPEN_TIME_HOURS}
+    if any(value not in allowed_values for value in chosen + was_open):
+        return show(OPEN_TIMES_BAD_FORM_ERROR, 400)
+    chosen, was_open = set(chosen), set(was_open)
+
+    # Only hours that have not started are changed (boxes was just rebuilt at this moment). An hour that started
+    # while the page was open is skipped quietly rather than rejecting the whole save.
+    added = removed = 0
+    with db.transaction() as con:
+        for box in boxes:
+            hour = str(box["hour"])
+            if hour in chosen and box["status"] is None:
+                # Add it, unless an open or booked row for that hour appeared a moment ago (checked in the INSERT).
+                added += con.execute(
+                    """
+                    INSERT INTO availability_slots (tutor_id, start_at, end_at)
+                    SELECT ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+1 hour')
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM availability_slots WHERE tutor_id = ? AND start_at = ? AND status <> 'removed'
+                    )
+                    """,
+                    (tutor_id, box["start_at"], box["start_at"], tutor_id, box["start_at"]),
+                ).rowcount
+            elif hour not in chosen and hour in was_open:
+                # Remove it only while it is still open: a booked hour is never touched (cancel the session instead).
+                removed += con.execute(
+                    "UPDATE availability_slots SET status = 'removed' WHERE tutor_id = ? AND start_at = ? AND status = 'open'",
+                    (tutor_id, box["start_at"]),
+                ).rowcount
+
+    if added or removed:
+        parts = []
+        if added:
+            parts.append(f"{minutes_label(added * 60)} added")
+        if removed:
+            parts.append(f"{minutes_label(removed * 60)} removed")
+        flash("Saved: " + ", ".join(parts) + ".")
+    else:
+        flash("No changes.")
+    # Back to the same day (a fresh GET), so a browser refresh never sends the form twice.
+    return redirect(url_for("tutor_times_day", day_text=day_text))

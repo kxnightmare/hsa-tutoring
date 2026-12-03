@@ -1,0 +1,34 @@
+{#
+  tutor_mark.html: the confirm page before a tutor marks one of their own sessions Completed or Missed (milestone 7).
+  Receives: session_row (id, start_at, minutes, student_first, student_last), allowed (the button is shown only
+  while the session can still be marked), outcome ('completed' or 'missed'), label (the outcome as shown),
+  and not_allowed_message.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Mark as {{ label }} | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Mark as {{ label }}?</h1>
+    <p class="muted">
+        {{ session_row.student_first }} {{ session_row.student_last }} ·
+        {{ session_row.start_at | boston_time }} (Boston time) · {{ session_row.minutes | minutes_label }}
+    </p>
+
+    {% if not allowed %}
+        <p class="form-error" role="alert">{{ not_allowed_message }}</p>
+    {% else %}
+        <p>This is final. Only HSA can change it afterwards.</p>
+        {# A missed session keeps its hours (decision 4), so the page says so before the tutor confirms. #}
+        {% if outcome == "missed" %}
+            <p>The hours for this session stay used.</p>
+        {% endif %}
+
+        <form method="post" action="{{ url_for('mark_session', session_id=session_row.id, outcome=outcome) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit">Yes, mark {{ label }}</button>
+        </form>
+    {% endif %}
+
+    <p class="muted"><a href="{{ url_for('tutor_home') }}">Back to my schedule</a></p>
+{% endblock %}

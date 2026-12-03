@@ -344,6 +344,9 @@ class TestAccountPage(PermissionTestCase):
 
     def test_page_never_shows_a_password_hash_or_other_people(self):
         html = self.login("sam@example.edu").get("/account").get_data(as_text=True)
+        # The CSRF token is random letters, which once in a few thousand pages happen to spell "Dee".
+        # Blanking just the token values keeps every real part of the page checked.
+        html = re.sub(r'name="csrf_token" value="[^"]*"', 'name="csrf_token" value=""', html)
         for secret in ["pbkdf2", "scrypt", "kim@example.edu", "paula@example.edu", "Dee"]:
             with self.subTest(secret=secret):
                 self.assertNotIn(secret, html)
