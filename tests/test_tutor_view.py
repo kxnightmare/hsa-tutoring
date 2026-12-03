@@ -14,7 +14,7 @@ import sqlite3
 import unittest
 
 # timedelta moves the test clock.
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone
 
 # patch moves the frozen clock (app.utc_now).
 from unittest.mock import patch
@@ -28,11 +28,13 @@ from markupsafe import escape
 # EDGE (12 hours ahead). Ben's slot HIDDEN (2 days 8 hours ahead). Purchases: [1] Sam, [3] Maya,
 # [4] José (package 2, which only Ben teaches). NOW is frozen.
 from test_booking import NOW, BookingTestCase, at
+from test_login import FAST_HASH
 from test_dashboard import dashboard_section, start_of
 
 from app import (
     CANCEL_NOT_UPCOMING_ERROR, LINK_NOT_ALLOWED_ERROR, MARK_LABELS, MARK_NOT_ALLOWED_ERROR, MARK_WINDOW_DAYS,
-    MAX_MEETING_LINK_LENGTH, TUTOR_CANCEL_CUTOFF_HOURS, TUTOR_CANCEL_TOO_LATE_ERROR, app, meeting_link_problem,
+    MAX_MEETING_LINK_LENGTH, OPEN_TIME_HOURS, OPEN_TIMES_BAD_FORM_ERROR, OPEN_TIMES_DAYS, OPEN_TIMES_NO_PROFILE_ERROR,
+    TUTOR_CANCEL_CUTOFF_HOURS, TUTOR_CANCEL_TOO_LATE_ERROR, app, hour_label, hour_start_utc, meeting_link_problem,
 )
 
 LINK = "https://meet.example.edu/room-42"
@@ -891,3 +893,313 @@ class TestTutorCancelling(TutorViewTestCase):
             self.assertEqual(self.cancel(email="ben@example.edu").status_code, 400)
         self.assertEqual(self.row()["status"], "upcoming")
         self.assertEqual(self.slot_status("S1"), "booked")
+
+
+class TestOpenTimes(TutorViewTestCase):
+    """Step 4: tutors add and remove one-hour open times (Budom's decisions 6 and 7).
+
+    NOW is 12:00 UTC on Mon, June 3, 2030, which is 8:00 AM in Boston (daylight time, UTC-4).
+    Ada's fixture hours: SOON 7 PM and EDGE 8 PM on June 3, S1 4 PM and S2 5 PM on June 5, S7 4 PM on June 6,
+    FAR 8 AM on June 18, REMOVED (removed) on June 7. Ben has HIDDEN at 4 PM on June 5.
+    """
+
+    def path(self, day=None):
+        return "/tutor/times" + (f"/{day}" if day else "")
+
+    def page(self, day=None, email="ada@example.edu", when=None):
+        with patch("app.utc_now", return_value=when or NOW):
+            return self.browser(email).get(self.path(day))
+
+    def save(self, day, hours=(), was_open=(), email="ada@example.edu", when=None, token=True):
+        """Press Save on a day page with these boxes checked and these hours remembered as open at load."""
+        client = self.browser(email)
+        data = {"hours": [str(h) for h in hours], "was_open": [str(h) for h in was_open]}
+        if token:
+            data["csrf_token"] = self.page_token(client, "/account")
+        with patch("app.utc_now", return_value=when or NOW):
+            return client.post(self.path(day), data=data)
+
+    def boxes(self, day, email="ada@example.edu", when=None):
+        """Each box on the day page as (hour, 'open' / 'booked' / '-')."""
+        html = self.page(day, email, when).get_data(as_text=True)
+        found = re.findall(r'<input type="checkbox" id="hour-(\d+)"([^>]*)>', html)
+        return [(int(h), "booked" if "disabled" in attrs else "open" if "checked" in attrs else "-") for h, attrs in found]
+
+    def statuses(self, start_at, tutor_id=8):
+        """Every row's status for one tutor and start time, oldest first."""
+        con = sqlite3.connect(app.config["DATABASE"])
+        try:
+            return [row[0] for row in con.execute(
+                "SELECT status FROM availability_slots WHERE tutor_id = ? AND start_at = ? ORDER BY id", (tutor_id, start_at))]
+        finally:
+            con.close()
+
+    def day_line(self, day, email="ada@example.edu"):
+        """The overview line for one day, tags removed and spaces squeezed."""
+        html = self.page(email=email).get_data(as_text=True)
+        match = re.search(rf'<li>\s*<a href="/tutor/times/{day}">.*?</li>', html, re.S)
+        return " ".join(re.sub(r"<[^>]+>", " ", match.group(0)).split())
+
+    # --- Budom's numbers ---
+
+    def test_28_days_ahead(self):
+        self.assertEqual(OPEN_TIMES_DAYS, 28)  # Budom's decision 6: four weeks
+
+    def test_7_am_to_10_pm(self):
+        self.assertEqual(list(OPEN_TIME_HOURS), list(range(7, 23)))
+        self.assertEqual((hour_label(7), hour_label(12), hour_label(16), hour_label(22)), ("7:00 AM", "12:00 PM", "4:00 PM", "10:00 PM"))
+
+    # --- Boston time to UTC ---
+
+    def test_summer_and_winter_offsets(self):
+        self.assertEqual(hour_start_utc(date(2030, 6, 5), 16), "2030-06-05T20:00:00Z")  # daylight time, UTC-4
+        self.assertEqual(hour_start_utc(date(2030, 12, 5), 16), "2030-12-05T21:00:00Z")  # standard time, UTC-5
+
+    def test_daylight_saving_change_days(self):
+        # 2030: clocks go forward on March 10 and back on November 3. Hours 7 to 22 are past the change both days.
+        self.assertEqual(hour_start_utc(date(2030, 3, 10), 7), "2030-03-10T11:00:00Z")
+        self.assertEqual(hour_start_utc(date(2030, 3, 9), 7), "2030-03-09T12:00:00Z")
+        self.assertEqual(hour_start_utc(date(2030, 11, 3), 7), "2030-11-03T12:00:00Z")
+        self.assertEqual(hour_start_utc(date(2030, 11, 2), 7), "2030-11-02T11:00:00Z")
+        # Every box on both change days is a different hour, exactly one hour apart.
+        for day in [date(2030, 3, 10), date(2030, 11, 3)]:
+            starts = [datetime.strptime(hour_start_utc(day, h), "%Y-%m-%dT%H:%M:%SZ") for h in OPEN_TIME_HOURS]
+            with self.subTest(day=day):
+                self.assertEqual({b - a for a, b in zip(starts, starts[1:])}, {timedelta(hours=1)})
+
+    def test_adding_on_a_change_day_stores_the_right_hour(self):
+        when = datetime(2030, 11, 1, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(self.save("2030-11-03", hours=[16], when=when).status_code, 302)
+        self.assertEqual(self.statuses("2030-11-03T21:00:00Z"), ["open"])  # 4 PM standard time
+
+    # --- the day list ---
+
+    def test_the_list_shows_28_days_from_today(self):
+        html = self.page().get_data(as_text=True)
+        days = re.findall(r'href="/tutor/times/(\d{4}-\d\d-\d\d)"', html)
+        self.assertEqual(len(days), 28)
+        self.assertEqual((days[0], days[-1]), ("2030-06-03", "2030-06-30"))
+
+    def test_today_follows_boston_not_utc(self):
+        # 1:30 AM UTC on June 4 is still 9:30 PM on June 3 in Boston.
+        when = datetime(2030, 6, 4, 1, 30, tzinfo=timezone.utc)
+        html = self.page(when=when).get_data(as_text=True)
+        self.assertEqual(re.findall(r'href="/tutor/times/(\d{4}-\d\d-\d\d)"', html)[0], "2030-06-03")
+
+    def test_counts_per_day(self):
+        self.assertIn("2 open, 0 booked", self.day_line("2030-06-05"))
+        self.booked()  # S1
+        self.assertIn("1 open, 1 booked", self.day_line("2030-06-05"))
+        self.assertIn("no times", self.day_line("2030-06-04"))
+        self.assertIn("no times", self.day_line("2030-06-07"))  # only a removed hour that day
+
+    def test_counts_group_by_the_boston_day(self):
+        # 10 PM Boston on June 10 is 2 AM UTC on June 11.
+        self.run_sql("INSERT INTO availability_slots (tutor_id, start_at, end_at) VALUES (8, '2030-06-11T02:00:00Z', '2030-06-11T03:00:00Z')")
+        self.assertIn("1 open", self.day_line("2030-06-10"))
+        self.assertIn("no times", self.day_line("2030-06-11"))
+
+    def test_only_the_tutors_own_hours_count(self):
+        self.assertIn("1 open", self.day_line("2030-06-05", "ben@example.edu"))  # HIDDEN only
+        self.assertIn("2 open", self.day_line("2030-06-05"))
+
+    def test_the_schedule_links_here(self):
+        self.assertIn('href="/tutor/times">Manage open times<', self.home())
+
+    # --- the day page ---
+
+    def test_the_day_page_boxes(self):
+        boxes = self.boxes("2030-06-05")
+        self.assertEqual([h for h, _ in boxes], list(range(7, 23)))
+        self.assertEqual(dict(boxes)[16], "open")
+        self.assertEqual(dict(boxes)[17], "open")
+        self.assertEqual(dict(boxes)[15], "-")
+
+    def test_booked_hours_are_locked(self):
+        self.booked()  # S1, 4 PM June 5
+        self.assertEqual(dict(self.boxes("2030-06-05"))[16], "booked")
+        html = self.page("2030-06-05").get_data(as_text=True)
+        self.assertNotIn('name="was_open" value="16"', html)
+        self.assertIn('name="was_open" value="17"', html)
+
+    def test_started_hours_are_hidden(self):
+        # NOW is 8:00 AM in Boston: the 7 AM and 8 AM hours have started.
+        self.assertEqual([h for h, _ in self.boxes("2030-06-03")], list(range(9, 23)))
+
+    def test_a_day_with_every_hour_gone(self):
+        late = datetime(2030, 6, 4, 3, 30, tzinfo=timezone.utc)  # 11:30 PM Boston on June 3
+        html = self.page("2030-06-03", when=late).get_data(as_text=True)
+        self.assertIn("already started or passed", html)
+        self.assertNotIn("<fieldset", html)
+
+    def test_another_tutors_hours_never_show(self):
+        self.assertEqual(dict(self.boxes("2030-06-05", "ben@example.edu"))[17], "-")  # Ada's S2
+
+    # --- adding and removing ---
+
+    def test_adding_hours(self):
+        response = self.save("2030-06-06", hours=[10, 11, 16], was_open=[16])
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].endswith("/tutor/times/2030-06-06"))
+        self.assertEqual(self.statuses("2030-06-06T14:00:00Z"), ["open"])  # 10 AM Boston
+        self.assertEqual(self.statuses("2030-06-06T15:00:00Z"), ["open"])
+        self.assertEqual(self.statuses("2030-06-06T20:00:00Z"), ["open"])  # S7, unchanged, not duplicated
+        end = self.db_value("SELECT end_at FROM availability_slots WHERE tutor_id = 8 AND start_at = '2030-06-06T14:00:00Z'")
+        self.assertEqual(end, "2030-06-06T15:00:00Z")
+
+    def test_families_can_book_an_added_hour(self):
+        self.save("2030-06-06", hours=[10, 16], was_open=[16])
+        slot_id = self.db_value("SELECT id FROM availability_slots WHERE tutor_id = 8 AND start_at = '2030-06-06T14:00:00Z'")
+        self.assertIn(f'/book/slot/{slot_id}"', self.browser("sam@example.edu").get("/tutors/8").get_data(as_text=True))
+
+    def test_removing_an_hour(self):
+        self.assertEqual(self.save("2030-06-05", hours=[17], was_open=[16, 17]).status_code, 302)
+        self.assertEqual(self.statuses("2030-06-05T20:00:00Z"), ["removed"])  # S1
+        self.assertEqual(self.statuses("2030-06-05T21:00:00Z"), ["open"])  # S2 kept
+
+    def test_a_removed_hour_can_be_added_again(self):
+        self.save("2030-06-05", hours=[17], was_open=[16, 17])
+        self.save("2030-06-05", hours=[16, 17], was_open=[17])
+        self.assertEqual(self.statuses("2030-06-05T20:00:00Z"), ["removed", "open"])  # a new row; history kept
+
+    def test_the_message_after_saving(self):
+        client = self.browser("ada@example.edu")
+        token = self.page_token(client, "/account")
+        client.post(self.path("2030-06-05"), data={"csrf_token": token, "hours": ["9", "10", "17"], "was_open": ["16", "17"]})
+        self.assertIn("Saved: 2 hours added, 1 hour removed.", client.get(self.path("2030-06-05")).get_data(as_text=True))
+        client.post(self.path("2030-06-05"), data={"csrf_token": token, "hours": ["9", "10", "17"], "was_open": ["9", "10", "17"]})
+        self.assertIn("No changes.", client.get(self.path("2030-06-05")).get_data(as_text=True))
+
+    def test_a_booked_hour_is_never_removed(self):
+        self.booked()  # S1 booked
+        # Even a forged form that says 16 was open and is now unchecked leaves it booked.
+        self.save("2030-06-05", hours=[17], was_open=[16, 17])
+        self.assertEqual(self.statuses("2030-06-05T20:00:00Z"), ["booked"])
+        self.assertEqual(self.row_status(), "upcoming")
+
+    def row_status(self):
+        return self.db_value("SELECT status FROM sessions ORDER BY id DESC LIMIT 1")
+
+    def test_checking_a_booked_hour_changes_nothing(self):
+        self.booked()
+        self.save("2030-06-05", hours=[16, 17], was_open=[17])
+        self.assertEqual(self.statuses("2030-06-05T20:00:00Z"), ["booked"])
+
+    def test_an_old_copy_of_the_page_never_removes_a_newer_hour(self):
+        # Another tab added 10 AM after this page loaded: this page never knew it was open, so saving keeps it.
+        self.save("2030-06-05", hours=[10, 16, 17], was_open=[16, 17])
+        self.save("2030-06-05", hours=[16, 17], was_open=[16, 17])
+        self.assertEqual(self.statuses("2030-06-05T14:00:00Z"), ["open"])
+
+    def test_the_page_remembers_only_the_open_hours(self):
+        self.booked()  # S1 (4 PM) booked, S2 (5 PM) still open
+        html = self.page("2030-06-05").get_data(as_text=True)
+        self.assertEqual(re.findall(r'name="was_open" value="(\d+)"', html), ["17"])
+
+    def test_an_old_copy_of_the_real_page(self):
+        # Load the page exactly as a browser would, add 10 AM somewhere else, then submit the old page unchanged.
+        client = self.browser("ada@example.edu")
+        with patch("app.utc_now", return_value=NOW):
+            html = client.get(self.path("2030-06-05")).get_data(as_text=True)
+        form = {
+            "csrf_token": re.search(r'name="csrf_token" value="([^"]+)"', html).group(1),
+            "hours": re.findall(r'name="hours" value="(\d+)"\s*checked', html),
+            "was_open": re.findall(r'name="was_open" value="(\d+)"', html),
+        }
+        self.save("2030-06-05", hours=[10, 16, 17], was_open=[16, 17])  # the other tab
+        with patch("app.utc_now", return_value=NOW):
+            self.assertEqual(client.post(self.path("2030-06-05"), data=form).status_code, 302)
+        self.assertEqual(self.statuses("2030-06-05T14:00:00Z"), ["open"])
+        self.assertEqual(self.statuses("2030-06-05T20:00:00Z"), ["open"])
+
+    def test_an_hour_booked_while_the_page_was_open(self):
+        # The page showed 4 PM as open; a family booked it; the tutor then unchecks it and saves.
+        self.booked()
+        self.assertEqual(self.save("2030-06-05", hours=[17], was_open=[16, 17]).status_code, 302)
+        self.assertEqual(self.statuses("2030-06-05T20:00:00Z"), ["booked"])
+
+    def test_an_hour_that_started_while_the_page_was_open_is_skipped(self):
+        at_930 = datetime(2030, 6, 3, 13, 30, tzinfo=timezone.utc)  # 9:30 AM Boston
+        self.assertEqual(self.save("2030-06-03", hours=[9, 10], when=at_930).status_code, 302)
+        self.assertEqual(self.statuses("2030-06-03T13:00:00Z"), [])  # 9 AM: started, skipped
+        self.assertEqual(self.statuses("2030-06-03T14:00:00Z"), ["open"])  # 10 AM: added
+
+    def test_the_insert_never_doubles_an_hour(self):
+        # The page thinks 10 AM is free, but it was just added: the INSERT's own check stops a second row.
+        self.run_sql("INSERT INTO availability_slots (tutor_id, start_at, end_at) VALUES (8, '2030-06-06T14:00:00Z', '2030-06-06T15:00:00Z')")
+        stale = [{"hour": 10, "label": "10:00 AM", "start_at": "2030-06-06T14:00:00Z", "status": None}]
+        with patch("app.day_boxes", return_value=stale):
+            self.assertEqual(self.save("2030-06-06", hours=[10]).status_code, 302)
+        self.assertEqual(self.statuses("2030-06-06T14:00:00Z"), ["open"])
+
+    def test_the_same_hour_twice_in_the_form(self):
+        self.save("2030-06-06", hours=[10, 10, 16], was_open=[16])
+        self.assertEqual(self.statuses("2030-06-06T14:00:00Z"), ["open"])
+
+    def test_two_tutors_can_offer_the_same_hour(self):
+        self.save("2030-06-06", hours=[16], email="ben@example.edu")
+        self.assertEqual(self.statuses("2030-06-06T20:00:00Z", tutor_id=9), ["open"])
+        self.assertEqual(self.statuses("2030-06-06T20:00:00Z"), ["open"])  # Ada's S7
+
+    def test_another_tutor_cannot_remove_these_hours(self):
+        self.save("2030-06-05", hours=[], was_open=[16, 17], email="ben@example.edu")
+        self.assertEqual(self.statuses("2030-06-05T20:00:00Z"), ["open"])
+        self.assertEqual(self.statuses("2030-06-05T20:00:00Z", tutor_id=9), ["removed"])  # his own HIDDEN
+
+    # --- bad input ---
+
+    def test_unknown_hour_values_save_nothing(self):
+        for bad in ["3", "23", "6", "abc", "", "16.0", " 16", "-1"]:
+            for field in ["hours", "was_open"]:
+                with self.subTest(value=bad, field=field):
+                    form = {"hours": [10], "was_open": []}
+                    form[field] = list(form[field]) + [bad]
+                    response = self.save("2030-06-06", **form)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn(OPEN_TIMES_BAD_FORM_ERROR, response.get_data(as_text=True))
+                    self.assertEqual(self.statuses("2030-06-06T14:00:00Z"), [])
+
+    def test_days_outside_the_list_are_404(self):
+        for day in ["2030-06-02", "2030-07-01", "2030-6-05", "2030-06-5", "20300605", "2030-02-30", "tomorrow", "2030-06-05x"]:
+            with self.subTest(day=day):
+                self.assertEqual(self.page(day).status_code, 404)
+                self.assertEqual(self.save(day, hours=[10]).status_code, 404)
+
+    def test_the_first_and_last_days_open(self):
+        self.assertEqual(self.page("2030-06-03").status_code, 200)
+        self.assertEqual(self.page("2030-06-30").status_code, 200)
+
+    def test_no_form_token_saves_nothing(self):
+        self.assertEqual(self.save("2030-06-06", hours=[10], token=False).status_code, 400)
+        self.assertEqual(self.statuses("2030-06-06T14:00:00Z"), [])
+
+    # --- who can use it ---
+
+    def test_families_and_admins_get_403(self):
+        for email in ["sam@example.edu", "rob@example.edu", "admin@example.edu"]:
+            with self.subTest(email=email):
+                self.assertEqual(self.page(email=email).status_code, 403)
+                self.assertEqual(self.page("2030-06-06", email=email).status_code, 403)
+                self.assertEqual(self.save("2030-06-06", hours=[10], email=email).status_code, 403)
+        self.assertEqual(self.statuses("2030-06-06T14:00:00Z"), [])
+
+    def test_logged_out_goes_to_login(self):
+        for path in [self.path(), self.path("2030-06-06")]:
+            with self.subTest(path=path):
+                response = app.test_client().get(path)
+                self.assertEqual(response.status_code, 302)
+                self.assertIn("/login", response.headers["Location"])
+
+    def test_a_tutor_without_a_profile(self):
+        self.run_sql(
+            "INSERT INTO users (role, first_name, last_name, email, password_hash) VALUES ('tutor', 'New', 'Tutor', 'new@example.edu', ?)",
+            (FAST_HASH,),
+        )
+        overview = self.page(email="new@example.edu").get_data(as_text=True)
+        self.assertIn(OPEN_TIMES_NO_PROFILE_ERROR, overview)
+        self.assertNotIn('href="/tutor/times/', overview)
+        day = self.page("2030-06-06", email="new@example.edu").get_data(as_text=True)
+        self.assertIn(OPEN_TIMES_NO_PROFILE_ERROR, day)
+        self.assertNotIn("<fieldset", day)
+        self.assertEqual(self.save("2030-06-06", hours=[10], email="new@example.edu").status_code, 400)
+        self.assertEqual(self.db_value("SELECT count(*) FROM availability_slots WHERE start_at = '2030-06-06T14:00:00Z'"), 0)

@@ -26,6 +26,9 @@
         {% endif %}
     </p>
 
+    {# Where tutors add and remove the hours families can book (milestone 7, step 4). #}
+    <p><a href="{{ url_for('tutor_times') }}">Manage open times</a></p>
+
     {# To mark: shown only when something is waiting, so the page stays short on most days. #}
     {% if to_mark %}
         <h2 id="to-mark">To mark</h2>

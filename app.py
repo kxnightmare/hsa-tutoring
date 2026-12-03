@@ -3174,3 +3174,187 @@ def tutor_cancel_session(session_id):
 
     flash("Cancelled. The hours went back to the family, and the time came off the calendar.")
     return redirect(url_for("tutor_home"))
+
+
+# ============================================================
+# Open times (milestone 7, Budom's decisions 6 and 7)
+#   /tutor/times           the next OPEN_TIMES_DAYS days in Boston time, each linking to its own page
+#   /tutor/times/<date>    one day as one-hour boxes: checked means open. One Save adds and removes.
+# Open hours can be removed any time; booked hours are locked (cancel the session instead); hours that have
+# already started are hidden. Each hour is one availability_slots row, stored in UTC.
+# ============================================================
+
+# How far ahead a tutor can add open times: today plus the next 27 days, in Boston time (Budom's decision 6).
+OPEN_TIMES_DAYS = 28
+
+# The Boston start times that get a box: 7 AM up to 10 PM (the last hour ends at 11 PM). Budom's decision.
+# These hours exist exactly once on every day, including the two daylight-saving change days
+# (the skipped or repeated hour is always between 1 and 3 AM).
+OPEN_TIME_HOURS = range(7, 23)
+
+OPEN_TIMES_NO_PROFILE_ERROR = "Open times can be added once HSA has set up a tutor profile. Contact HSA."
+OPEN_TIMES_BAD_FORM_ERROR = "Something in the form was not recognized, so nothing was saved. Try again."
+
+
+def boston_today():
+    """Today's date in Boston (not UTC: at 9 PM in Boston it is already tomorrow in UTC)."""
+    return utc_now().astimezone(BOSTON).date()
+
+
+def open_times_days():
+    """The dates a tutor can manage, today first."""
+    today = boston_today()
+    return [today + timedelta(days=offset) for offset in range(OPEN_TIMES_DAYS)]
+
+
+def hour_start_utc(day, hour):
+    """The stored UTC text for `hour`:00 Boston time on `day`. ZoneInfo picks the right offset for that date."""
+    return datetime(day.year, day.month, day.day, hour, tzinfo=BOSTON).astimezone(timezone.utc).strftime(UTC_FORMAT)
+
+
+def hour_label(hour):
+    """7 -> '7:00 AM', 16 -> '4:00 PM'. lstrip("0") turns "04" into "4" (avoids %-I, which only works on a Mac)."""
+    return datetime(2000, 1, 1, hour).strftime("%I:00 %p").lstrip("0")
+
+
+def tutor_has_profile(tutor_id):
+    """True if HSA has created this tutor's profile row. Slots belong to a profile, so none can exist without it."""
+    return db.query("SELECT 1 FROM tutor_profiles WHERE user_id = ?", (tutor_id,), one=True) is not None
+
+
+def day_boxes(tutor_id, day):
+    """The day's boxes that have not started yet, in order. Each is a dict:
+    hour (7 to 22), label ('4:00 PM'), start_at (UTC text), and status: 'open', 'booked', or None (not offered).
+    A 'removed' row counts as None: the tutor can offer that hour again."""
+    now_text = utc_now().strftime(UTC_FORMAT)
+    starts = [(hour, hour_start_utc(day, hour)) for hour in OPEN_TIME_HOURS]
+    # Hours that have already started are hidden (Budom's decision 7).
+    starts = [(hour, start) for hour, start in starts if start > now_text]
+    if not starts:
+        return []
+    # One query for the whole day, limited to this tutor. The partial unique index means at most one
+    # open-or-booked row per hour.
+    rows = db.query(
+        """
+        SELECT start_at, status FROM availability_slots
+        WHERE tutor_id = ? AND status IN ('open', 'booked') AND start_at >= ? AND start_at <= ?
+        """,
+        (tutor_id, starts[0][1], starts[-1][1]),
+    )
+    status_by_start = {row["start_at"]: row["status"] for row in rows}
+    return [
+        {"hour": hour, "label": hour_label(hour), "start_at": start, "status": status_by_start.get(start)}
+        for hour, start in starts
+    ]
+
+
+@app.route("/tutor/times")
+@role_required("tutor")
+def tutor_times():
+    tutor_id = g.user["id"]
+    days = open_times_days()
+    has_profile = tutor_has_profile(tutor_id)
+
+    # Count open and booked hours per Boston day, from now to the end of the last day.
+    counts = {}
+    if has_profile:
+        window_end = hour_start_utc(days[-1] + timedelta(days=1), 0)
+        rows = db.query(
+            """
+            SELECT start_at, status FROM availability_slots
+            WHERE tutor_id = ? AND status IN ('open', 'booked') AND start_at > ? AND start_at < ?
+            ORDER BY start_at
+            """,
+            (tutor_id, utc_now().strftime(UTC_FORMAT), window_end),
+        )
+        for row in rows:
+            # Group by the Boston date, after converting (late evening in Boston is the next day in UTC).
+            local_day = datetime.strptime(row["start_at"], UTC_FORMAT).replace(tzinfo=timezone.utc).astimezone(BOSTON).date()
+            day_counts = counts.setdefault(local_day, {"open": 0, "booked": 0})
+            day_counts[row["status"]] += 1
+
+    listed = [
+        {"date": day.isoformat(), "label": day.strftime(f"%a, %b {day.day}"),
+         "open": counts.get(day, {}).get("open", 0), "booked": counts.get(day, {}).get("booked", 0)}
+        for day in days
+    ]
+    return render_template(
+        "tutor_times.html", days=listed, has_profile=has_profile,
+        no_profile_message=OPEN_TIMES_NO_PROFILE_ERROR, days_ahead=OPEN_TIMES_DAYS,
+    )
+
+
+@app.route("/tutor/times/<day_text>", methods=["GET", "POST"])
+@role_required("tutor")
+def tutor_times_day(day_text):
+    tutor_id = g.user["id"]
+
+    # The date must be written exactly as YYYY-MM-DD and be one of the days on the list; anything else is a 404.
+    # Comparing with isoformat() rejects lookalikes such as 2026-1-5 that strptime would also accept.
+    try:
+        day = datetime.strptime(day_text, "%Y-%m-%d").date()
+    except ValueError:
+        abort(404)
+    if day.isoformat() != day_text or day not in open_times_days():
+        abort(404)
+
+    has_profile = tutor_has_profile(tutor_id)
+    boxes = day_boxes(tutor_id, day) if has_profile else []
+
+    def show(error=None, status=200):
+        return render_template(
+            "tutor_times_day.html", day_label=day.strftime(f"%A, %B {day.day}"), day_text=day_text, boxes=boxes,
+            has_profile=has_profile, error=error, no_profile_message=OPEN_TIMES_NO_PROFILE_ERROR,
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if not has_profile:
+        return show(OPEN_TIMES_NO_PROFILE_ERROR, 400)
+
+    # hours: the boxes checked now. was_open: the hours that were open when the page loaded.
+    # Only an hour that was open at load and is unchecked now gets removed, so saving an old copy of the page
+    # never removes an hour added somewhere else in the meantime.
+    chosen = request.form.getlist("hours")
+    was_open = request.form.getlist("was_open")
+    allowed_values = {str(hour) for hour in OPEN_TIME_HOURS}
+    if any(value not in allowed_values for value in chosen + was_open):
+        return show(OPEN_TIMES_BAD_FORM_ERROR, 400)
+    chosen, was_open = set(chosen), set(was_open)
+
+    # Only hours that have not started are changed (boxes was just rebuilt at this moment). An hour that started
+    # while the page was open is skipped quietly rather than rejecting the whole save.
+    added = removed = 0
+    with db.transaction() as con:
+        for box in boxes:
+            hour = str(box["hour"])
+            if hour in chosen and box["status"] is None:
+                # Add it, unless an open or booked row for that hour appeared a moment ago (checked in the INSERT).
+                added += con.execute(
+                    """
+                    INSERT INTO availability_slots (tutor_id, start_at, end_at)
+                    SELECT ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+1 hour')
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM availability_slots WHERE tutor_id = ? AND start_at = ? AND status <> 'removed'
+                    )
+                    """,
+                    (tutor_id, box["start_at"], box["start_at"], tutor_id, box["start_at"]),
+                ).rowcount
+            elif hour not in chosen and hour in was_open:
+                # Remove it only while it is still open: a booked hour is never touched (cancel the session instead).
+                removed += con.execute(
+                    "UPDATE availability_slots SET status = 'removed' WHERE tutor_id = ? AND start_at = ? AND status = 'open'",
+                    (tutor_id, box["start_at"]),
+                ).rowcount
+
+    if added or removed:
+        parts = []
+        if added:
+            parts.append(f"{minutes_label(added * 60)} added")
+        if removed:
+            parts.append(f"{minutes_label(removed * 60)} removed")
+        flash("Saved: " + ", ".join(parts) + ".")
+    else:
+        flash("No changes.")
+    # Back to the same day (a fresh GET), so a browser refresh never sends the form twice.
+    return redirect(url_for("tutor_times_day", day_text=day_text))
