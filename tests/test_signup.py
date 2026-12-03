@@ -160,7 +160,7 @@ class TestChoicePage(SignupTestCase):
             with self.subTest(path=path):
                 response = self.client.get(path)
                 self.assertEqual(response.status_code, 302)
-                self.assertEqual(response.headers["Location"], "/tutors")
+                self.assertEqual(response.headers["Location"], "/dashboard")
         self.assertNotIn('href="/signup"', self.client.get("/").get_data(as_text=True))
 
     def test_logged_in_visitor_cannot_post_a_second_account(self):

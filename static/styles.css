@@ -587,3 +587,60 @@ body {
     padding: 0.5rem 0;
     border-bottom: 1px solid #e5e5e5;
 }
+
+/* Student dashboard (milestone 6). */
+
+/* The Join button: a filled link, so it stands out in the session list once the window opens. */
+.join-button {
+    display: inline-block;
+    margin-left: 0.5rem;
+    padding: 0.2rem 0.75rem;
+    border-radius: 4px;
+    background: #a51c30;
+    color: #fff;
+    text-decoration: none;
+    font-weight: 600;
+}
+
+.package-list {
+    list-style: none;
+    padding: 0;
+}
+
+.package-list li {
+    padding: 0.4rem 0;
+    border-bottom: 1px solid #e5e5e5;
+}
+
+/* Hours left gets the weight, since it is the number families look for. */
+.package-hours {
+    font-weight: 600;
+    margin-left: 0.5rem;
+}
+
+/* Past session labels: Completed, Ended, Missed. */
+.session-status {
+    margin-left: 0.5rem;
+    font-size: 0.9em;
+}
+
+/* Missed sessions stand out in HSA crimson. */
+.session-missed {
+    color: #a51c30;
+    font-weight: 600;
+}
+
+/* My tutors on the dashboard (milestone 6). */
+.tutor-list {
+    list-style: none;
+    padding: 0;
+}
+
+.tutor-list li {
+    padding: 0.5rem 0;
+    border-bottom: 1px solid #e5e5e5;
+}
+
+.tutor-list-name {
+    font-weight: 600;
+}

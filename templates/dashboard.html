@@ -1,0 +1,148 @@
+{#
+  dashboard.html: one student's dashboard (milestone 6). Replaces the milestone 5 upcoming list.
+  Receives: student (id, first_name, last_name),
+            upcoming (each with tutor_name, tutor_id, start_at, minutes, type, location, join, meeting_link),
+            with_hours and used_up (packages, each with name, purchased_at, minutes_total, minutes_left),
+            join_opens_minutes (how early the Join button appears),
+            past and cancelled (the newest history_limit of each, with tutor_name, start_at, minutes, and status or
+            cancelled_by), past_labels and cancelled_by_labels (the words shown for each status and side),
+            my_tutors (each with tutor_id, tutor_name, headline, last_at, next_at, bookable).
+  meeting_link is only filled in when join is "open" (see join_state in app.py).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Dashboard | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>{{ student.first_name }} {{ student.last_name }}</h1>
+
+    {# id="upcoming" marks where this section starts, so the page can link to it and tests can find it. #}
+    <h2 id="upcoming">Upcoming sessions</h2>
+    {% if upcoming %}
+        <ul class="session-list">
+            {% for item in upcoming %}
+                <li>
+                    {# Each session's page has the details and, when allowed, the Cancel button. #}
+                    <a href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
+                        {{ item.start_at | boston_time }}
+                    </a>
+                    with {{ item.tutor_name }}
+                    <span class="muted">· {{ item.minutes | minutes_label }}</span>
+
+                    {# What replaces the Join button depends on join_state in app.py. #}
+                    {% if item.join == "open" %}
+                        {# rel="noopener noreferrer" stops the meeting site from reaching back into this tab. #}
+                        <a class="join-button" href="{{ item.meeting_link }}" target="_blank" rel="noopener noreferrer">Join</a>
+                    {% elif item.join == "not_yet" %}
+                        <span class="muted">· Online. Link opens {{ join_opens_minutes }} min before.</span>
+                    {% elif item.join == "no_link" %}
+                        <span class="muted">· Online. The tutor adds the link.</span>
+                    {% else %}
+                        <span class="muted">· In person: {{ item.location }}</span>
+                    {% endif %}
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>No upcoming sessions. <a href="{{ url_for('tutors') }}">Find a tutor</a></p>
+    {% endif %}
+
+    {# id="my-tutors" marks where this section starts, so the page can link to it and tests can find it. #}
+    <h2 id="my-tutors">My tutors</h2>
+    {% if my_tutors %}
+        <ul class="tutor-list">
+            {% for tutor in my_tutors %}
+                <li>
+                    <span class="tutor-list-name">{{ tutor.tutor_name }}</span>
+                    {# A tutor who is no longer public keeps only the name: the headline and link stay hidden. #}
+                    {% if tutor.bookable %}
+                        {% if tutor.headline %}<span class="muted">· {{ tutor.headline }}</span>{% endif %}
+                    {% endif %}
+                    <br>
+                    <span class="muted">
+                        {% if tutor.next_at %}Next session: {{ tutor.next_at | boston_time }}{% else %}Last session: {{ tutor.last_at | boston_time }}{% endif %}
+                    </span>
+                    {% if tutor.bookable %}
+                        <a class="child-action" href="{{ url_for('tutor_profile', tutor_id=tutor.tutor_id) }}">Book again</a>
+                    {% else %}
+                        <span class="muted">· Not taking bookings right now</span>
+                    {% endif %}
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">Tutors show up here after a first session.</p>
+    {% endif %}
+
+    {# id="past" marks where this section starts, so the page can link to it and tests can find it. #}
+    <h2 id="past">Past sessions</h2>
+    {% if past %}
+        <ul class="session-list">
+            {% for item in past %}
+                <li>
+                    <a href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
+                        {{ item.start_at | boston_time }}
+                    </a>
+                    with {{ item.tutor_name }}
+                    <span class="muted">· {{ item.minutes | minutes_label }}</span>
+                    {# "Missed" gets its own class so it stands out from the rest. #}
+                    <span class="session-status {% if item.status == 'missed' %}session-missed{% endif %}">{{ past_labels[item.status] }}</span>
+                </li>
+            {% endfor %}
+        </ul>
+        {% if past | length == history_limit %}
+            <p class="muted">Showing the last {{ history_limit }}.</p>
+        {% endif %}
+    {% else %}
+        <p class="muted">No past sessions yet.</p>
+    {% endif %}
+
+    {# id="cancelled" marks where this section starts, so the page can link to it and tests can find it. #}
+    <h2 id="cancelled">Cancelled sessions</h2>
+    {% if cancelled %}
+        <ul class="session-list muted">
+            {% for item in cancelled %}
+                <li>
+                    <a href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
+                        {{ item.start_at | boston_time }}
+                    </a>
+                    with {{ item.tutor_name }}
+                    · Cancelled by {{ cancelled_by_labels[item.cancelled_by] }}
+                </li>
+            {% endfor %}
+        </ul>
+        {% if cancelled | length == history_limit %}
+            <p class="muted">Showing the last {{ history_limit }}.</p>
+        {% endif %}
+    {% else %}
+        <p class="muted">No cancelled sessions.</p>
+    {% endif %}
+
+    {# id="packages" marks where this section starts, so the page can link to it and tests can find it. #}
+    <h2 id="packages">Packages</h2>
+    {% if with_hours %}
+        <ul class="package-list">
+            {% for package in with_hours %}
+                <li>
+                    {{ package.name }}
+                    <span class="package-hours">{{ package.minutes_left | minutes_label }} left of {{ package.minutes_total | minutes_label }}</span>
+                    <span class="muted">· Bought {{ package.purchased_at | boston_month }}</span>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p>No package with hours left.</p>
+    {% endif %}
+
+    {# Used-up packages stay visible, smaller, so a family can see what was bought before. #}
+    {% if used_up %}
+        <h3 class="muted">Used up</h3>
+        <ul class="package-list muted">
+            {% for package in used_up %}
+                <li>{{ package.name }} · {{ package.minutes_total | minutes_label }} · Bought {{ package.purchased_at | boston_month }}</li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+
+    <p><a href="{{ url_for('tutors') }}">Find a tutor</a> · <a href="{{ url_for('account') }}">Account</a></p>
+{% endblock %}
