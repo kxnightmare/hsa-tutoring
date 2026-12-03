@@ -3358,3 +3358,251 @@ def tutor_times_day(day_text):
         flash("No changes.")
     # Back to the same day (a fresh GET), so a browser refresh never sends the form twice.
     return redirect(url_for("tutor_times_day", day_text=day_text))
+
+
+# ============================================================
+# Messaging (milestone 9, Marcus's decisions)
+#   /messages                                  the inbox: every thread the person can see, newest first,
+#                                              then everyone they could start a thread with
+#   /messages/<student_id>/<tutor_id>          one conversation: GET shows it, POST sends a message
+# A conversation belongs to one student and one tutor. The student, their actively linked parents, and the tutor
+# all see the same thread. A thread can only exist after at least one booking between the two (any status).
+# Messages are a permanent record: there is no edit or delete anywhere.
+# The database enforces the same rules (schema.sql: conversations_need_booking, messages_who_can_send, and
+# messages_never_edited), so a mistake here cannot let an outsider in.
+# Admins get no messaging pages here; reading message logs belongs to the admin view (milestone 8).
+# ============================================================
+
+# A message can be at most this long. schema.sql has the same number.
+MAX_MESSAGE_LENGTH = 2000
+
+# The conversation page shows the newest this many messages (Marcus's decision), oldest at the top.
+MESSAGES_SHOWN = 100
+
+# How many messages one person can send per hour, across all threads (Marcus's decision). Stops floods
+# from a stuck key or a script, while leaving plenty of room for real conversation.
+MAX_MESSAGES_PER_HOUR = 30
+
+# How many characters of the newest message the inbox shows under each thread.
+PREVIEW_LENGTH = 80
+
+MESSAGE_EMPTY_ERROR = "Write a message first."
+MESSAGE_TOO_LONG_ERROR = f"A message can be at most {MAX_MESSAGE_LENGTH} characters."
+MESSAGE_LIMIT_ERROR = f"The limit is {MAX_MESSAGES_PER_HOUR} messages an hour. Try again later."
+MESSAGE_NOT_SENT_ERROR = "This message could not be sent. Reload the page and try again."
+
+# Every student + tutor pair the logged-in person may message, with the names each page needs and the thread
+# (if one exists). One row per pair, built from sessions, because a booking is what allows messaging.
+# {where} is filled in by message_pairs() with one of two fixed conditions (never with anything a visitor typed).
+# LEFT JOIN keeps pairs with no conversation yet: their conversation columns come back empty (NULL).
+# The two inner SELECTs find the thread's newest message (by id, which only ever grows) for the inbox preview.
+MESSAGE_PAIRS_SQL = f"""
+    SELECT sessions.student_id, sessions.tutor_id,
+           students.first_name AS student_first, students.last_name AS student_last,
+           {PUBLIC_NAME_SQL} AS tutor_name,
+           conversations.id AS conversation_id, conversations.updated_at,
+           (SELECT body FROM messages WHERE conversation_id = conversations.id ORDER BY id DESC LIMIT 1) AS last_body,
+           (SELECT created_at FROM messages WHERE conversation_id = conversations.id ORDER BY id DESC LIMIT 1) AS last_at
+    FROM sessions
+    JOIN users AS students ON students.id = sessions.student_id
+    JOIN users ON users.id = sessions.tutor_id
+    JOIN tutor_profiles ON tutor_profiles.user_id = sessions.tutor_id
+    LEFT JOIN conversations
+           ON conversations.student_id = sessions.student_id AND conversations.tutor_id = sessions.tutor_id
+    WHERE {{where}}
+    GROUP BY sessions.student_id, sessions.tutor_id
+"""
+
+
+def message_student_ids():
+    """The students whose threads the logged-in student or parent may see and write in.
+
+    A student: only themselves. A parent: every child with an active link (family_children already runs each one
+    through can_act_for, so a deactivated child or an ended link drops out). Anyone else: none.
+    """
+    role = g.user["role"]
+    if role == "student":
+        return [g.user["id"]] if can_act_for(g.user["id"]) else []
+    if role == "parent":
+        return [child["id"] for child in family_children(g.user["id"])]
+    return []
+
+
+def message_pairs(student_id=None, tutor_id=None):
+    """Every pair the logged-in person may message, or just the one pair asked for (an empty list if not allowed).
+
+    A tutor: their own pairs, minus students whose accounts were deactivated.
+    A student or parent: the pairs of the students from message_student_ids().
+    Both pages use this one function, so the inbox and the conversation page can never disagree about access.
+    """
+    if g.user["role"] == "tutor":
+        where = "sessions.tutor_id = ? AND students.status <> 'deactivated'"
+        params = [g.user["id"]]
+    else:
+        ids = message_student_ids()
+        if not ids:
+            return []
+        # One ? per student id, like "sessions.student_id IN (?, ?)". Only the count of ?s comes from Python.
+        where = f"sessions.student_id IN ({', '.join('?' * len(ids))})"
+        params = list(ids)
+
+    # Narrow to one pair when the conversation page asks about it.
+    if student_id is not None:
+        where += " AND sessions.student_id = ? AND sessions.tutor_id = ?"
+        params += [student_id, tutor_id]
+
+    return db.query(MESSAGE_PAIRS_SQL.format(where=where), params)
+
+
+def message_sender_label(sender):
+    """How one message's writer is named on the conversation page (Marcus's decision for parents).
+
+    The reader's own messages say "Me". A tutor shows their public name (the same one families see on the
+    directory). A student shows their full name. A parent shows their full name and "(parent)".
+    No email or phone number is ever shown.
+    """
+    if sender["id"] == g.user["id"]:
+        return "Me"
+    if sender["role"] == "tutor":
+        return sender["tutor_name"]
+    if sender["role"] == "parent":
+        return f"{sender['first_name']} {sender['last_name']} (parent)"
+    return f"{sender['first_name']} {sender['last_name']}"
+
+
+def message_preview(body):
+    """The start of a message for the inbox, on one line, cut at PREVIEW_LENGTH characters with "..." if longer."""
+    # split() and join() turn every line break and run of spaces into a single space.
+    one_line = " ".join(body.split())
+    if len(one_line) <= PREVIEW_LENGTH:
+        return one_line
+    return one_line[:PREVIEW_LENGTH].rstrip() + "..."
+
+
+def messages_sent_last_hour(user_id):
+    """How many messages this person sent in the last hour, for the send limit."""
+    since = (utc_now() - timedelta(hours=1)).strftime(UTC_FORMAT)
+    row = db.query(
+        "SELECT count(*) AS n FROM messages WHERE sender_id = ? AND created_at > ?", (user_id, since), one=True
+    )
+    return row["n"]
+
+
+@app.route("/messages")
+@role_required("student", "parent", "tutor")
+def messages_inbox():
+    pairs = message_pairs()
+
+    # Threads with messages, newest first. Pairs with no thread yet go in the "start a conversation" list.
+    # A thread only ever exists with at least one message (both are saved together in send_message below).
+    threads = [pair for pair in pairs if pair["conversation_id"] is not None]
+    threads.sort(key=lambda pair: (pair["last_at"] or "", pair["conversation_id"]), reverse=True)
+    can_start = [pair for pair in pairs if pair["conversation_id"] is None]
+    # Alphabetical, by the name this reader sees: the student's for a tutor, the tutor's for a family.
+    if g.user["role"] == "tutor":
+        can_start.sort(key=lambda pair: (pair["student_first"], pair["student_last"]))
+    else:
+        can_start.sort(key=lambda pair: (pair["tutor_name"], pair["student_first"]))
+
+    return render_template(
+        "messages_inbox.html",
+        threads=[dict(pair, preview=message_preview(pair["last_body"] or "")) for pair in threads],
+        can_start=can_start,
+        # A parent sees each child's name next to the tutor, since several children can share a tutor.
+        show_student=g.user["role"] != "student",
+    )
+
+
+@app.route("/messages/<int:student_id>/<int:tutor_id>", methods=["GET", "POST"])
+@role_required("student", "parent", "tutor")
+def conversation(student_id, tutor_id):
+    # Numbers too big for SQLite can never be real ids, so they get the same 404 as any other unknown pair.
+    if student_id > SQLITE_MAX_INTEGER or tutor_id > SQLITE_MAX_INTEGER:
+        abort(404)
+
+    # The access check: this pair must be one the logged-in person may message. Not allowed and not existing look
+    # the same (404), so changing numbers in the address bar reveals nothing.
+    found = message_pairs(student_id, tutor_id)
+    if not found:
+        abort(404)
+    pair = found[0]
+
+    def show(error=None, typed="", status=200):
+        # typed: the message just written, shown again after a mistake so it does not have to be retyped.
+        shown, has_older = [], False
+        if pair["conversation_id"] is not None:
+            # Newest MESSAGES_SHOWN + 1 messages: the extra one only says whether older messages exist.
+            rows = db.query(
+                f"""
+                SELECT messages.id, messages.body, messages.created_at,
+                       senders.id AS sender_id, senders.role, senders.first_name, senders.last_name,
+                       COALESCE(tutor_profiles.display_name,
+                                senders.first_name || ' ' || substr(senders.last_name, 1, 1)) AS tutor_name
+                FROM messages
+                JOIN users AS senders ON senders.id = messages.sender_id
+                LEFT JOIN tutor_profiles ON tutor_profiles.user_id = senders.id
+                WHERE messages.conversation_id = ?
+                ORDER BY messages.id DESC
+                LIMIT {MESSAGES_SHOWN + 1}
+                """,
+                (pair["conversation_id"],),
+            )
+            has_older = len(rows) > MESSAGES_SHOWN
+            # Keep the newest MESSAGES_SHOWN, then flip them so the oldest is at the top, like a chat.
+            for row in reversed(rows[:MESSAGES_SHOWN]):
+                sender = dict(row, id=row["sender_id"])
+                shown.append({
+                    "body": row["body"], "created_at": row["created_at"],
+                    "sender": message_sender_label(sender), "mine": row["sender_id"] == g.user["id"],
+                })
+        return render_template(
+            "conversation.html", pair=pair, messages=shown, has_older=has_older, shown_limit=MESSAGES_SHOWN,
+            error=error, typed=typed, max_length=MAX_MESSAGE_LENGTH, is_tutor=g.user["role"] == "tutor",
+            show_student=g.user["role"] != "student",
+        ), status
+
+    if request.method == "GET":
+        return show()
+
+    # Browsers send line breaks as \r\n. They are stored as plain \n, so every message looks the same everywhere.
+    # strip() then removes spaces and line breaks at either end, which the database also requires.
+    body = request.form.get("body", "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not body:
+        return show(MESSAGE_EMPTY_ERROR, status=400)
+    if len(body) > MAX_MESSAGE_LENGTH:
+        return show(MESSAGE_TOO_LONG_ERROR, body, 400)
+    if "\x00" in body:
+        # A hidden null byte never comes from a real keyboard. The database refuses it too.
+        return show(MESSAGE_NOT_SENT_ERROR, status=400)
+    if messages_sent_last_hour(g.user["id"]) >= MAX_MESSAGES_PER_HOUR:
+        # 429 means "too many requests".
+        return show(MESSAGE_LIMIT_ERROR, body, 429)
+
+    now = utc_now().strftime(UTC_FORMAT)
+    try:
+        # The thread (if this is the first message) and the message are saved together, so a thread never exists
+        # without a message. ON CONFLICT DO NOTHING: if the thread already exists (or someone else started it a
+        # moment ago), the existing one is used instead of failing.
+        with db.transaction() as con:
+            con.execute(
+                """
+                INSERT INTO conversations (student_id, tutor_id, created_at, updated_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT (student_id, tutor_id) DO NOTHING
+                """,
+                (student_id, tutor_id, now, now),
+            )
+            thread_id = con.execute(
+                "SELECT id FROM conversations WHERE student_id = ? AND tutor_id = ?", (student_id, tutor_id)
+            ).fetchone()["id"]
+            con.execute(
+                "INSERT INTO messages (conversation_id, sender_id, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (thread_id, g.user["id"], body, now, now),
+            )
+    except sqlite3.IntegrityError:
+        # The database refused it: for example, a parent's link ended between loading the page and pressing Send.
+        # Nothing was saved (the transaction undid both writes).
+        return show(MESSAGE_NOT_SENT_ERROR, body, 400)
+
+    # Back to the same conversation as a fresh GET, so a browser refresh never sends the message twice.
+    # #latest jumps to the bottom, where the new message is.
+    return redirect(url_for("conversation", student_id=student_id, tutor_id=tutor_id, _anchor="latest"))
