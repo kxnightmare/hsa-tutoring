@@ -1,0 +1,41 @@
+{#
+  tutor_link.html: a tutor adds, changes, or removes the meeting link for one of their own sessions (milestone 7).
+  Receives: session_row (id, start_at, minutes, student_first, student_last), allowed (the form is shown only
+  while a link can still be added), error (one message, or None), value (what goes in the box),
+  and not_allowed_message.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Meeting link | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Meeting link</h1>
+    <p class="muted">
+        {{ session_row.student_first }} {{ session_row.student_last }} ·
+        {{ session_row.start_at | boston_time }} (Boston time) · {{ session_row.minutes | minutes_label }}
+    </p>
+
+    {% if not allowed %}
+        <p class="form-error" role="alert">{{ not_allowed_message }}</p>
+    {% else %}
+        {% if error %}
+            <p class="form-error" role="alert" id="meeting_link-errors">{{ error }}</p>
+        {% endif %}
+
+        <form class="auth-form" method="post" action="{{ url_for('session_link', session_id=session_row.id) }}" novalidate>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <label for="meeting_link">Link (Zoom or similar)</label>
+            <p class="form-hint" id="link-hint">Starts with https://. The family sees a Join button 15 minutes before the start. Leave the box empty to remove the link.</p>
+            {# type="url" would make some browsers refuse links before this page can explain why, so it is text. #}
+            <input id="meeting_link" name="meeting_link" type="text" inputmode="url" maxlength="500"
+                   value="{{ value }}" autocomplete="off" autofocus
+                   aria-describedby="link-hint{% if error %} meeting_link-errors{% endif %}"
+                   {%- if error %} aria-invalid="true"{% endif %}>
+
+            <button type="submit">Save link</button>
+        </form>
+    {% endif %}
+
+    <p class="muted"><a href="{{ url_for('tutor_home') }}">Back to my schedule</a></p>
+{% endblock %}

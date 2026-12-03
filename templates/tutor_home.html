@@ -34,6 +34,8 @@
                     <span class="muted">· {{ item.minutes | minutes_label }}</span>
                     {% if item.type == "online" %}
                         <span class="muted">· Online, {% if item.has_link %}link added{% else %}no link yet{% endif %}</span>
+                        {# The link page checks again that this session belongs to the logged-in tutor. #}
+                        <a class="child-action" href="{{ url_for('session_link', session_id=item.id) }}">{% if item.has_link %}Change link{% else %}Add link{% endif %}</a>
                     {% else %}
                         <span class="muted">· In person: {{ item.location }}</span>
                     {% endif %}

@@ -24,7 +24,7 @@ from unittest.mock import patch
 from test_booking import NOW, BookingTestCase, at
 from test_dashboard import dashboard_section
 
-from app import app
+from app import LINK_NOT_ALLOWED_ERROR, MAX_MEETING_LINK_LENGTH, app, meeting_link_problem
 
 LINK = "https://meet.example.edu/room-42"
 
@@ -157,6 +157,202 @@ class TestProfileStatus(TutorViewTestCase):
         self.assertIn("Profile: waiting for HSA approval.", self.home("ben@example.edu"))
         self.run_sql("UPDATE tutor_profiles SET approval_status = 'rejected' WHERE user_id = 9")
         self.assertIn("Profile: not approved. Contact HSA with questions.", self.home("ben@example.edu"))
+
+
+class TestMeetingLinks(TutorViewTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.session_id = self.booked()  # Sam with Ada, online, 2 days 8 hours ahead
+
+    def path(self, session_id=None):
+        return f"/tutor/sessions/{session_id or self.session_id}/link"
+
+    def save(self, link, email="ada@example.edu", session_id=None, when=None):
+        client = self.browser(email)
+        token = self.page_token(client, "/tutor")
+        if when is None:
+            return client.post(self.path(session_id), data={"meeting_link": link, "csrf_token": token})
+        with patch("app.utc_now", return_value=when):
+            return client.post(self.path(session_id), data={"meeting_link": link, "csrf_token": token})
+
+    def stored(self, session_id=None):
+        return self.db_value("SELECT meeting_link FROM sessions WHERE id = ?", (session_id or self.session_id,))
+
+    def test_the_schedule_links_to_the_page(self):
+        html = self.home()
+        self.assertIn(f'href="{self.path()}"', html)
+        self.assertIn(">Add link<", html)
+        self.save(LINK)
+        self.assertIn(">Change link<", self.home())
+
+    def test_saving_a_link(self):
+        response = self.save(LINK)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/tutor")
+        self.assertEqual(self.stored(), LINK)
+        self.assertIn("Online, link added", self.home())
+
+    def test_the_family_join_button_uses_it(self):
+        self.save(LINK)
+        start = NOW + timedelta(days=2, hours=8)
+        with patch("app.utc_now", return_value=start - timedelta(minutes=10)):
+            html = self.browser("sam@example.edu").get("/students/1/dashboard").get_data(as_text=True)
+        self.assertIn(f'class="join-button" href="{LINK}"', html)
+
+    def test_the_form_shows_the_current_link(self):
+        self.save(LINK)
+        html = self.browser("ada@example.edu").get(self.path()).get_data(as_text=True)
+        self.assertIn(f'value="{LINK}"', html)
+        self.assertIn("Sam Lee", html)
+
+    def test_spaces_at_the_ends_are_removed(self):
+        self.save(f"   {LINK}  ")
+        self.assertEqual(self.stored(), LINK)
+
+    def test_an_empty_box_removes_the_link(self):
+        self.save(LINK)
+        client = self.browser("ada@example.edu")
+        response = client.post(self.path(), data={"meeting_link": "  ", "csrf_token": self.page_token(client, "/tutor")})
+        self.assertEqual(response.status_code, 302)
+        self.assertIsNone(self.stored())
+        self.assertIn("Link removed.", client.get("/tutor").get_data(as_text=True))
+
+    def test_bad_links_are_refused_and_nothing_changes(self):
+        self.save(LINK)
+        for bad in ["http://zoom.example.com/j/1", "HTTPS://zoom.example.com/j/1", "javascript:alert(1)", "zoom.example.com/j/1", "https://",
+                    "https://localhost/room", "https://zoom.example.com@evil.example/j/1", "https://user:pw@zoom.example.com/j/1",
+                    "https://zoom.example.com/j/1 2", "https://zoom.example.com/j/1\t2", "https://zoom.example.com\\@evil.example",
+                    "https://zoom.example.com/" + "a" * MAX_MEETING_LINK_LENGTH, "ftp://zoom.example.com/j/1", "//zoom.example.com/j/1"]:
+            with self.subTest(link=bad):
+                response = self.save(bad)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(self.stored(), LINK)
+                self.assertIn('class="form-error"', response.get_data(as_text=True))
+
+    def test_the_phishing_trick_gets_its_own_message(self):
+        html = self.save("https://zoom.example.com@evil.example/j/1").get_data(as_text=True)
+        self.assertIn("The link can&#39;t contain @ before the site name.", html)
+
+    def test_good_links(self):
+        for good in ["https://meet.google.com/abc-defg-hij?pwd=abc", "https://meet.google.com/abc-defg-hij",
+                     "https://harvard.zoom.example.com/j/1", "https://meet.example.edu:8443/room",
+                     "https://zoom.example.com/j/1#start", "https://teams.microsoft.com/l/meetup-join/a%40b"]:
+            with self.subTest(link=good):
+                self.assertEqual(self.save(good).status_code, 302)
+                self.assertEqual(self.stored(), good)
+
+    def test_exactly_500_characters_is_fine(self):
+        link = "https://zoom.example.com/" + "a" * (MAX_MEETING_LINK_LENGTH - len("https://zoom.example.com/"))
+        self.assertEqual(len(link), 500)
+        self.assertEqual(self.save(link).status_code, 302)
+        self.assertEqual(self.save(link + "a").status_code, 400)
+
+    def test_a_refused_link_is_shown_again_safely(self):
+        html = self.save('javascript:"><b>x</b>').get_data(as_text=True)
+        self.assertIn('value="javascript:&#34;&gt;&lt;b&gt;x&lt;/b&gt;"', html)
+        self.assertNotIn("<b>x</b>", html)
+
+    def test_quotes_in_a_saved_link_stay_inside_the_link(self):
+        odd = 'https://zoom.example.com/j/1"onmouseover="x'
+        self.save(odd)
+        start = NOW + timedelta(days=2, hours=8)
+        with patch("app.utc_now", return_value=start):
+            html = self.browser("sam@example.edu").get("/students/1/dashboard").get_data(as_text=True)
+        self.assertNotIn('"onmouseover="', html)
+        self.assertIn("&#34;onmouseover=&#34;x", html)
+
+    def test_only_the_sessions_own_tutor(self):
+        ben = self.browser("ben@example.edu")
+        self.assertEqual(ben.get(self.path()).status_code, 404)
+        response = ben.post(self.path(), data={"meeting_link": LINK, "csrf_token": self.page_token(ben, "/tutor")})
+        self.assertEqual(response.status_code, 404)
+        self.assertIsNone(self.stored())
+
+    def test_families_and_admins_cannot_use_it(self):
+        for email in ["sam@example.edu", "rob@example.edu", "admin@example.edu"]:
+            with self.subTest(email=email):
+                self.assertEqual(self.browser(email).get(self.path()).status_code, 403)
+
+    def test_logged_out_visitors_are_sent_to_log_in(self):
+        response = app.test_client().get(self.path())
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login", response.headers["Location"])
+
+    def test_missing_and_huge_ids(self):
+        ada = self.browser("ada@example.edu")
+        for session_id in ["999", "99999999999999999999"]:
+            with self.subTest(session_id=session_id):
+                self.assertEqual(ada.get(f"/tutor/sessions/{session_id}/link").status_code, 404)
+
+    def test_no_csrf_token_changes_nothing(self):
+        response = self.browser("ada@example.edu").post(self.path(), data={"meeting_link": LINK})
+        self.assertEqual(response.status_code, 400)
+        self.assertIsNone(self.stored())
+
+    def test_in_person_sessions_take_no_link(self):
+        in_person = self.booked(slot="S7", type="in_person", location="Lamont Library")
+        html = self.browser("ada@example.edu").get(self.path(in_person)).get_data(as_text=True)
+        self.assertIn(LINK_NOT_ALLOWED_ERROR, html)
+        self.assertNotIn('name="meeting_link"', html)
+        self.assertEqual(self.save(LINK, session_id=in_person).status_code, 400)
+        self.assertIsNone(self.stored(in_person))
+        self.assertNotIn(f'href="{self.path(in_person)}"', self.home())
+
+    def test_cancelled_and_marked_sessions_take_no_link(self):
+        for status in ["cancelled", "completed", "missed"]:
+            with self.subTest(status=status):
+                if status == "cancelled":
+                    self.run_sql("UPDATE sessions SET status = 'cancelled', cancelled_by = 'admin', cancelled_by_user = 6, "
+                                 "cancelled_at = ? WHERE id = ?", (at(), self.session_id))
+                else:
+                    self.run_sql("UPDATE sessions SET status = ?, cancelled_by = NULL, cancelled_by_user = NULL, "
+                                 "cancelled_at = NULL WHERE id = ?", (status, self.session_id))
+                self.assertEqual(self.save(LINK).status_code, 400)
+                self.assertIsNone(self.stored())
+                # The page itself explains and shows no form.
+                html = self.browser("ada@example.edu").get(self.path()).get_data(as_text=True)
+                self.assertIn(LINK_NOT_ALLOWED_ERROR, html)
+                self.assertNotIn('name="meeting_link"', html)
+
+    def test_after_the_end_the_page_shows_no_form(self):
+        with patch("app.utc_now", return_value=NOW + timedelta(days=2, hours=9)):
+            html = self.browser("ada@example.edu").get(self.path()).get_data(as_text=True)
+        self.assertIn(LINK_NOT_ALLOWED_ERROR, html)
+        self.assertNotIn('name="meeting_link"', html)
+        with patch("app.utc_now", return_value=NOW + timedelta(days=2, hours=8, minutes=59, seconds=59)):
+            html = self.browser("ada@example.edu").get(self.path()).get_data(as_text=True)
+        self.assertIn('name="meeting_link"', html)
+
+    def test_allowed_until_the_session_ends(self):
+        start = NOW + timedelta(days=2, hours=8)
+        self.assertEqual(self.save(LINK, when=start + timedelta(minutes=59, seconds=59)).status_code, 302)
+        self.assertEqual(self.save("https://zoom.example.com/j/2", when=start + timedelta(hours=1)).status_code, 400)
+        self.assertEqual(self.stored(), LINK)
+
+    def test_checked_again_on_submit(self):
+        # The form was opened in time, but Save was pressed after the session ended.
+        client = self.browser("ada@example.edu")
+        token = self.page_token(client, self.path())
+        with patch("app.utc_now", return_value=NOW + timedelta(days=2, hours=9)):
+            response = client.post(self.path(), data={"meeting_link": LINK, "csrf_token": token})
+        self.assertEqual(response.status_code, 400)
+        self.assertIsNone(self.stored())
+
+
+class TestMeetingLinkProblem(unittest.TestCase):
+    """meeting_link_problem on its own."""
+
+    def test_messages(self):
+        self.assertIsNone(meeting_link_problem("https://zoom.example.com/j/1"))
+        self.assertEqual(meeting_link_problem("http://zoom.example.com/j/1"), "The link must start with https://")
+        self.assertEqual(meeting_link_problem("https://a b.com"), "The link can't contain spaces, tabs, or line breaks.")
+        self.assertEqual(meeting_link_problem("https://zoom.example.com\\x"), "The link can't contain a backslash.")
+        self.assertEqual(meeting_link_problem("https://x@zoom.example.com/j/1"), "The link can't contain @ before the site name.")
+        self.assertEqual(meeting_link_problem("https://zoom"), "Enter a full meeting link, like https://meet.google.com/abc-defg-hij")
+        self.assertEqual(meeting_link_problem("https://" + "a" * 600 + ".com"), "Keep the link under 500 characters.")
+        # An @ after the site name (in the path) is fine: only the part before the site name is a trick.
+        self.assertIsNone(meeting_link_problem("https://zoom.example.com/j/1?email=a@b.com"))
 
 
 if __name__ == "__main__":

@@ -16,6 +16,9 @@ from datetime import datetime, timedelta, timezone
 # wraps keeps a decorated page function's real name, so url_for("account") still finds it after wrapping.
 from functools import wraps
 
+# urlsplit breaks a web address into its parts (scheme, host, path), so a meeting link can be checked piece by piece.
+from urllib.parse import urlsplit
+
 # ZoneInfo knows Boston's time zone rules, including daylight saving time (built into Python).
 from zoneinfo import ZoneInfo
 
@@ -2861,3 +2864,120 @@ def tutor_home():
         profile_status=tutor_profile_status(profile) if profile else "pending",
         upcoming=upcoming,
     )
+
+
+# ============================================================
+# Meeting links (milestone 7, Budom's decisions)
+#   /tutor/sessions/<id>/link    the tutor adds, changes, or removes the link for one of their own online sessions
+# Allowed any time before the session ends, for upcoming online sessions only. The link is what makes the
+# family's Join button work (milestone 6).
+# ============================================================
+
+# The database allows links up to 500 characters (sessions.meeting_link).
+MAX_MEETING_LINK_LENGTH = 500
+
+LINK_NOT_ALLOWED_ERROR = "Links can only be added to upcoming online sessions that have not ended."
+
+
+def meeting_link_problem(link):
+    """A friendly message if a meeting link cannot be saved, or None if it is fine. An empty link is fine
+    (it removes the link), so the caller handles that case first.
+
+    The database already insists on https:// and no spaces. This adds checks a browser cares about:
+    a real host name, and no "name@" part before the host. In https://zoom.example.com@evil.example everything before
+    the @ is just a user name, so a browser goes to evil.example: a common phishing trick.
+    """
+    if len(link) > MAX_MEETING_LINK_LENGTH:
+        return f"Keep the link under {MAX_MEETING_LINK_LENGTH} characters."
+    if has_hidden_characters(link) or " " in link:
+        return "The link can't contain spaces, tabs, or line breaks."
+    # A backslash is read differently by different browsers, so it is never allowed.
+    if "\\" in link:
+        return "The link can't contain a backslash."
+    parts = urlsplit(link)
+    # Lowercase https only, so the database's https:// check and this one always agree.
+    if not link.startswith("https://") or parts.scheme != "https":
+        return "The link must start with https://"
+    if "@" in parts.netloc:
+        return "The link can't contain @ before the site name."
+    # hostname is the site name without any port, like zoom.example.com. It must exist and contain a dot.
+    if not parts.hostname or "." not in parts.hostname:
+        return "Enter a full meeting link, like https://meet.google.com/abc-defg-hij"
+    return None
+
+
+def own_session_for_link(session_id):
+    """The logged-in tutor's own session with what the link page needs, or None if it is not theirs.
+
+    tutor_id = the logged-in tutor is part of the lookup, so another tutor's session is never found (404).
+    """
+    if session_id > SQLITE_MAX_INTEGER:
+        return None
+    return db.query(
+        """
+        SELECT sessions.id, sessions.start_at, sessions.end_at, sessions.minutes, sessions.type, sessions.status,
+               sessions.meeting_link, students.first_name AS student_first, students.last_name AS student_last
+        FROM sessions
+        JOIN users AS students ON students.id = sessions.student_id
+        WHERE sessions.id = ? AND sessions.tutor_id = ?
+        """,
+        (session_id, g.user["id"]),
+        one=True,
+    )
+
+
+def link_allowed(session_row):
+    """True while a link can still be added: an upcoming online session that has not ended (Budom's decision)."""
+    return (
+        session_row["type"] == "online"
+        and session_row["status"] == "upcoming"
+        and session_row["end_at"] > utc_now().strftime(UTC_FORMAT)
+    )
+
+
+@app.route("/tutor/sessions/<int:session_id>/link", methods=["GET", "POST"])
+@role_required("tutor")
+def session_link(session_id):
+    booked = own_session_for_link(session_id)
+    if booked is None:
+        abort(404)
+
+    allowed = link_allowed(booked)
+
+    def show(error=None, typed=None, status=200):
+        # typed: what the tutor just typed, shown again after a mistake so it does not have to be retyped.
+        return render_template(
+            "tutor_link.html", session_row=booked, allowed=allowed, error=error,
+            value=(booked["meeting_link"] or "") if typed is None else typed,
+            not_allowed_message=LINK_NOT_ALLOWED_ERROR,
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if not allowed:
+        # Checked again on submit: the session may have ended (or been cancelled) while the form was open.
+        return show(status=400)
+
+    # .strip() removes spaces copied by accident at either end. An empty box removes the link.
+    link = request.form.get("meeting_link", "").strip()
+    if link:
+        problem = meeting_link_problem(link)
+        if problem:
+            return show(problem, link, 400)
+
+    # tutor_id, status, type, and end time are all checked again inside the UPDATE, so a session that changed a
+    # moment ago is never updated. rowcount says whether it really happened.
+    with db.transaction() as con:
+        changed = con.execute(
+            """
+            UPDATE sessions SET meeting_link = ?
+            WHERE id = ? AND tutor_id = ? AND status = 'upcoming' AND type = 'online' AND end_at > ?
+            """,
+            (link or None, session_id, g.user["id"], utc_now().strftime(UTC_FORMAT)),
+        ).rowcount
+    if changed != 1:
+        allowed = False
+        return show(status=400)
+
+    flash("Link saved." if link else "Link removed.")
+    return redirect(url_for("tutor_home"))
