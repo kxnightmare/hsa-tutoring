@@ -411,6 +411,29 @@ class TestSetupRefused(SetupTestCase):
         self.assertIn(escaped(SETUP_CODE_WRONG_ERROR), response.get_data(as_text=True))
         self.assertEqual(self.maya()["email"], "maya@example.edu")
 
+    def test_email_taken_at_the_last_moment_gets_the_friendly_message(self):
+        # The email check says "free", then someone takes it before the save, so the database's UNIQUE rule refuses.
+        # The page must say "taken", count it toward the sign-up limit, and change nothing.
+        _, code = self.make_setup_code(self.browser("paula@example.edu"), 5)
+        with patch("app.email_is_taken", side_effect=[False, True]):
+            response, client = self.set_up_login(code, email="sam@example.edu")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(escaped(SETUP_EMAIL_TAKEN_ERROR), response.get_data(as_text=True))
+        self.assertEqual(self.attempts("email_taken"), 1)
+        self.assertMayaUnchanged()
+        self.assertEqual(self.setup_status(), "active")  # the code was not used up
+        self.assertIsNone(self.logged_in_id(client))
+
+    def test_any_other_database_refusal_is_a_plain_500_and_changes_nothing(self):
+        # If the database refuses for a reason the page did not expect, it must not pretend the email was taken.
+        _, code = self.make_setup_code(self.browser("paula@example.edu"), 5)
+        with patch("app.email_is_taken", return_value=False):
+            response, _ = self.set_up_login(code, email="sam@example.edu")
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn("IntegrityError", response.get_data(as_text=True))
+        self.assertMayaUnchanged()
+        self.assertEqual(self.setup_status(), "active")
+
     def test_csrf_token_is_required(self):
         _, code = self.make_setup_code(self.browser("paula@example.edu"), 5)
         response = app.test_client().post("/signup/setup", data={
