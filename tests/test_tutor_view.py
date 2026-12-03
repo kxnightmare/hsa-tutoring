@@ -19,6 +19,9 @@ from datetime import timedelta
 # patch moves the frozen clock (app.utc_now).
 from unittest.mock import patch
 
+# escape is the function Jinja uses on page text, so it writes "can't" exactly as the page does.
+from markupsafe import escape
+
 # The booking world: Ada [8] is the bookable tutor (approved, public); Ben [9] is approved but hidden; Tia [2] is
 # an inactive tutor with no profile row. Sam [1] (Rob [10] is his parent), Maya [5] and José [7] (Paula [4] is
 # their parent), Dana [6] admin. Ada's slots: S1 (2 days 8 hours ahead), S2 after it, S7 (3 days ahead),
@@ -28,8 +31,8 @@ from test_booking import NOW, BookingTestCase, at
 from test_dashboard import dashboard_section, start_of
 
 from app import (
-    LINK_NOT_ALLOWED_ERROR, MARK_LABELS, MARK_NOT_ALLOWED_ERROR, MARK_WINDOW_DAYS, MAX_MEETING_LINK_LENGTH, app,
-    meeting_link_problem,
+    CANCEL_NOT_UPCOMING_ERROR, LINK_NOT_ALLOWED_ERROR, MARK_LABELS, MARK_NOT_ALLOWED_ERROR, MARK_WINDOW_DAYS,
+    MAX_MEETING_LINK_LENGTH, TUTOR_CANCEL_CUTOFF_HOURS, TUTOR_CANCEL_TOO_LATE_ERROR, app, meeting_link_problem,
 )
 
 LINK = "https://meet.example.edu/room-42"
@@ -623,7 +626,7 @@ class TestMarkingSessions(TutorViewTestCase):
         con.row_factory = sqlite3.Row
         row = con.execute("SELECT * FROM sessions WHERE id = ?", (self.session_id,)).fetchone()
         con.close()
-        with patch("app.own_session_for_link", return_value=row):
+        with patch("app.own_tutor_session", return_value=row):
             self.assertEqual(self.mark(email="ben@example.edu").status_code, 400)
         self.assertEqual(self.status(), "upcoming")
 
@@ -669,3 +672,222 @@ class TestMarkingDatabaseRules(TutorViewTestCase):
     def test_an_upcoming_session_can_still_be_cancelled(self):
         self.cancel()
         self.assertEqual(self.db_value("SELECT status FROM sessions WHERE id = ?", (self.session_id,)), "cancelled")
+
+
+class TestTutorCancelling(TutorViewTestCase):
+    """Step 3b: the tutor cancels their own upcoming session at least 24 hours ahead (Budom's decision 5)."""
+
+    def setUp(self):
+        super().setUp()
+        self.used_before_booking = self.minutes_used()
+        self.session_id = self.booked()  # Sam with Ada, online, S1: starts 2 days 8 hours after NOW
+        self.START = start_of(at(days=2, hours=8))
+        # LAST_CHANCE is exactly 24 hours before the start: the last moment a tutor can cancel.
+        self.LAST_CHANCE = self.START - timedelta(hours=TUTOR_CANCEL_CUTOFF_HOURS)
+
+    def path(self, session_id=None):
+        return f"/tutor/sessions/{session_id or self.session_id}/cancel"
+
+    def cancel(self, email="ada@example.edu", session_id=None, when=None, token=True):
+        """Press the confirm button at time `when` (NOW by default)."""
+        client = self.browser(email)
+        data = {"csrf_token": self.page_token(client, "/account")} if token else {}
+        with patch("app.utc_now", return_value=when or NOW):
+            return client.post(self.path(session_id), data=data)
+
+    def confirm_page(self, email="ada@example.edu", session_id=None, when=None):
+        with patch("app.utc_now", return_value=when or NOW):
+            return self.browser(email).get(self.path(session_id))
+
+    def row(self, session_id=None):
+        return {
+            column: self.db_value(f"SELECT {column} FROM sessions WHERE id = ?", (session_id or self.session_id,))
+            for column in ["status", "cancelled_by", "cancelled_by_user"]
+        }
+
+    def slot_status(self, name):
+        return self.db_value("SELECT status FROM availability_slots WHERE id = ?", (self.slots[name],))
+
+    def minutes_used(self):
+        return self.db_value("SELECT minutes_used FROM purchases WHERE id = 1")
+
+    def schedule_has_cancel_link(self, when=None):
+        return f'href="{self.path()}"' in self.home(when=when or NOW)
+
+    # --- Budom's number ---
+
+    def test_the_cutoff_is_24_hours(self):
+        self.assertEqual(TUTOR_CANCEL_CUTOFF_HOURS, 24)  # Budom's decision 5, written as 24 on purpose
+
+    # --- cancelling ---
+
+    def test_cancelling(self):
+        response = self.cancel()
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.headers["Location"].endswith("/tutor"))
+        self.assertEqual(self.row(), {"status": "cancelled", "cancelled_by": "tutor", "cancelled_by_user": 8})
+
+    def test_the_hours_go_back_to_the_family(self):
+        self.assertEqual(self.minutes_used(), self.used_before_booking + 60)
+        self.cancel()
+        self.assertEqual(self.minutes_used(), self.used_before_booking)
+
+    def test_the_hour_comes_off_the_calendar(self):
+        self.assertEqual(self.slot_status("S1"), "booked")
+        self.cancel()
+        self.assertEqual(self.slot_status("S1"), "removed")  # not reopened for another family
+        # The profile no longer offers that time.
+        html = self.browser("sam@example.edu").get("/tutors/8").get_data(as_text=True)
+        self.assertNotIn(f'/book/slot/{self.slots["S1"]}"', html)
+
+    def test_another_sessions_hour_stays_booked(self):
+        other = self.booked(slot="S7")  # a second session with Ada, a day later
+        self.cancel(session_id=other)
+        self.assertEqual(self.slot_status("S7"), "removed")
+        self.assertEqual(self.slot_status("S1"), "booked")  # the first session's hour is untouched
+
+    def test_a_two_hour_session_takes_both_hours_off(self):
+        # A fresh 2-hour booking on S2 is impossible (S1 is taken), so cancel the first one as the family,
+        # then book S1 and S2 together and cancel that as the tutor.
+        family = self.browser("sam@example.edu")
+        family.post(f"/students/1/sessions/{self.session_id}/cancel", data={"csrf_token": self.page_token(family, "/account")})
+        self.assertEqual(self.slot_status("S1"), "open")
+        two_hours = self.booked(minutes="120")
+        self.assertEqual((self.slot_status("S1"), self.slot_status("S2")), ("booked", "booked"))
+        self.cancel(session_id=two_hours)
+        self.assertEqual((self.slot_status("S1"), self.slot_status("S2")), ("removed", "removed"))
+
+    def test_other_open_hours_are_left_alone(self):
+        self.cancel()
+        for name in ["S2", "S7", "FAR"]:
+            with self.subTest(slot=name):
+                self.assertEqual(self.slot_status(name), "open")
+        self.assertEqual(self.slot_status("HIDDEN"), "open")  # Ben's
+
+    def test_the_confirmation_message(self):
+        client = self.browser("ada@example.edu")
+        client.post(self.path(), data={"csrf_token": self.page_token(client, "/account")})
+        self.assertIn("Cancelled. The hours went back to the family", client.get("/tutor").get_data(as_text=True))
+
+    def test_the_family_sees_cancelled_by_the_tutor(self):
+        self.cancel()
+        html = self.browser("sam@example.edu").get("/students/1/dashboard").get_data(as_text=True)
+        cancelled = dashboard_section(html, "cancelled")
+        self.assertIn("Cancelled by the tutor", cancelled)
+        self.assertNotIn("Ada", cancelled.split("Cancelled by")[1].split("<")[0])  # the side, never the person
+
+    def test_it_leaves_the_schedule(self):
+        self.cancel()
+        self.assertEqual(self.upcoming_items(self.home()), [])
+
+    # --- the 24-hour line ---
+
+    def test_exactly_24_hours_before_is_allowed(self):
+        self.assertTrue(self.schedule_has_cancel_link(self.LAST_CHANCE))
+        self.assertEqual(self.cancel(when=self.LAST_CHANCE).status_code, 302)
+        self.assertEqual(self.row()["status"], "cancelled")
+
+    def test_one_second_later_is_too_late(self):
+        too_late = self.LAST_CHANCE + timedelta(seconds=1)
+        self.assertFalse(self.schedule_has_cancel_link(too_late))
+        self.assertEqual(self.cancel(when=too_late).status_code, 400)
+        self.assertEqual(self.row()["status"], "upcoming")
+        self.assertEqual(self.slot_status("S1"), "booked")
+        html = self.confirm_page(when=too_late).get_data(as_text=True)
+        self.assertIn(str(escape(TUTOR_CANCEL_TOO_LATE_ERROR)), html)
+        self.assertNotIn(">Cancel session<", html)
+
+    # --- what cannot be cancelled ---
+
+    def test_a_session_the_family_cancelled(self):
+        family = self.browser("sam@example.edu")
+        family.post(f"/students/1/sessions/{self.session_id}/cancel", data={"csrf_token": self.page_token(family, "/account")})
+        self.assertEqual(self.cancel().status_code, 400)
+        self.assertEqual(self.row()["cancelled_by"], "student")  # still the family's cancellation
+        self.assertEqual(self.slot_status("S1"), "open")  # the family's cancel reopened it; nothing removed it
+        self.assertIn(CANCEL_NOT_UPCOMING_ERROR, self.confirm_page().get_data(as_text=True))
+
+    def test_cancelling_twice(self):
+        self.cancel()
+        used = self.minutes_used()
+        self.assertEqual(self.cancel().status_code, 400)
+        self.assertEqual(self.minutes_used(), used)  # no second refund
+
+    def test_a_marked_session(self):
+        self.run_sql("UPDATE sessions SET status = 'completed' WHERE id = ?", (self.session_id,))
+        self.assertEqual(self.cancel().status_code, 400)
+        self.assertEqual(self.row()["status"], "completed")
+
+    # --- the confirm page ---
+
+    def test_the_confirm_page(self):
+        response = self.confirm_page()
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Cancel the session with Sam", html)
+        self.assertIn("go back to the family", html)
+        self.assertIn("comes off the calendar", html)
+        self.assertIn(">Cancel session<", html)
+        self.assertEqual(self.row()["status"], "upcoming")  # opening the page saves nothing
+
+    def test_the_schedule_links_to_it(self):
+        self.assertTrue(self.schedule_has_cancel_link())
+
+    # --- who can cancel ---
+
+    def test_another_tutor_gets_404(self):
+        self.assertEqual(self.confirm_page(email="ben@example.edu").status_code, 404)
+        self.assertEqual(self.cancel(email="ben@example.edu").status_code, 404)
+        self.assertEqual(self.row()["status"], "upcoming")
+
+    def test_families_and_admins_get_403(self):
+        for email in ["sam@example.edu", "rob@example.edu", "admin@example.edu"]:
+            with self.subTest(email=email):
+                self.assertEqual(self.confirm_page(email=email).status_code, 403)
+                self.assertEqual(self.cancel(email=email).status_code, 403)
+                self.assertEqual(self.row()["status"], "upcoming")
+
+    def test_logged_out_goes_to_login(self):
+        response = app.test_client().get(self.path())
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("/login", response.headers["Location"])
+
+    def test_missing_and_huge_ids_are_404(self):
+        for session_id in [999, 2 ** 63, 10 ** 30]:
+            with self.subTest(session_id=session_id):
+                self.assertEqual(self.confirm_page(session_id=session_id).status_code, 404)
+                self.assertEqual(self.cancel(session_id=session_id).status_code, 404)
+
+    def test_no_form_token_cancels_nothing(self):
+        self.assertEqual(self.cancel(token=False).status_code, 400)
+        self.assertEqual(self.row()["status"], "upcoming")
+
+    # --- the UPDATE repeats every rule ---
+
+    def test_the_save_rechecks_the_status(self):
+        family = self.browser("sam@example.edu")
+        family.post(f"/students/1/sessions/{self.session_id}/cancel", data={"csrf_token": self.page_token(family, "/account")})
+        with patch("app.tutor_cancel_allowed", return_value=True):
+            self.assertEqual(self.cancel().status_code, 400)
+        self.assertEqual(self.row()["cancelled_by"], "student")
+        self.assertEqual(self.slot_status("S1"), "open")
+
+    def test_the_save_rechecks_the_24_hours(self):
+        with patch("app.tutor_cancel_allowed", return_value=True):
+            self.assertEqual(self.cancel(when=self.LAST_CHANCE + timedelta(seconds=1)).status_code, 400)
+        self.assertEqual(self.row()["status"], "upcoming")
+        self.assertEqual(self.slot_status("S1"), "booked")
+
+    def test_the_save_rechecks_the_tutor(self):
+        con = sqlite3.connect(app.config["DATABASE"])
+        con.row_factory = sqlite3.Row
+        # The same columns own_tutor_session returns, so the page can still show the session.
+        row = con.execute(
+            "SELECT sessions.*, users.first_name AS student_first, users.last_name AS student_last "
+            "FROM sessions JOIN users ON users.id = sessions.student_id WHERE sessions.id = ?", (self.session_id,),
+        ).fetchone()
+        con.close()
+        with patch("app.own_tutor_session", return_value=row):
+            self.assertEqual(self.cancel(email="ben@example.edu").status_code, 400)
+        self.assertEqual(self.row()["status"], "upcoming")
+        self.assertEqual(self.slot_status("S1"), "booked")

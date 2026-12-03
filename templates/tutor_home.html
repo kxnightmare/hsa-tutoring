@@ -1,7 +1,7 @@
 {#
   tutor_home.html: the logged-in tutor's own page (milestone 7).
   Receives: profile_status ('public', 'hidden', 'pending', or 'rejected'),
-            upcoming (each with id, start_at, minutes, type, location, has_link, student_first, student_last),
+            upcoming (each with id, start_at, minutes, type, location, has_link, can_cancel, student_first, student_last),
             to_mark (ended sessions waiting for a mark: id, start_at, minutes, student_first, student_last),
             mark_labels (outcome word to label), and mark_window_days.
   Only the tutor's own sessions ever reach this page (see tutor_home in app.py).
@@ -59,6 +59,10 @@
                         <a class="child-action" href="{{ url_for('session_link', session_id=item.id) }}">{% if item.has_link %}Change link{% else %}Add link{% endif %}</a>
                     {% else %}
                         <span class="muted">· In person: {{ item.location }}</span>
+                    {% endif %}
+                    {# Cancel shows only while the session is 24 or more hours away; the page checks again. #}
+                    {% if item.can_cancel %}
+                        <a class="child-action" href="{{ url_for('tutor_cancel_session', session_id=item.id) }}">Cancel</a>
                     {% endif %}
                 </li>
             {% endfor %}

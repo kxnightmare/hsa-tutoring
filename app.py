@@ -2850,13 +2850,15 @@ def tutor_home():
         """
         SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.type, sessions.location,
                sessions.meeting_link IS NOT NULL AS has_link,
+               sessions.start_at >= ? AS can_cancel,
                students.first_name AS student_first, students.last_name AS student_last
         FROM sessions
         JOIN users AS students ON students.id = sessions.student_id
         WHERE sessions.tutor_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
         ORDER BY sessions.start_at, sessions.id
         """,
-        (tutor_id, utc_now().strftime(UTC_FORMAT)),
+        # can_cancel uses the same cutoff as tutor_cancel_allowed, so the Cancel link only shows when it will work.
+        (tutor_cancel_cutoff(), tutor_id, utc_now().strftime(UTC_FORMAT)),
     )
 
     # To mark: this tutor's sessions that have ended within the last MARK_WINDOW_DAYS days and are still
@@ -2925,8 +2927,8 @@ def meeting_link_problem(link):
     return None
 
 
-def own_session_for_link(session_id):
-    """The logged-in tutor's own session with what the link page needs, or None if it is not theirs.
+def own_tutor_session(session_id):
+    """The logged-in tutor's own session with what the link, mark, and cancel pages need, or None if it is not theirs.
 
     tutor_id = the logged-in tutor is part of the lookup, so another tutor's session is never found (404).
     """
@@ -2957,7 +2959,7 @@ def link_allowed(session_row):
 @app.route("/tutor/sessions/<int:session_id>/link", methods=["GET", "POST"])
 @role_required("tutor")
 def session_link(session_id):
-    booked = own_session_for_link(session_id)
+    booked = own_tutor_session(session_id)
     if booked is None:
         abort(404)
 
@@ -3047,8 +3049,8 @@ def mark_session(session_id, outcome):
     # An unknown outcome and another tutor's session both get the same plain 404.
     if outcome not in MARK_LABELS:
         abort(404)
-    # The same lookup as the link page: tutor_id = the logged-in tutor is part of it.
-    booked = own_session_for_link(session_id)
+    # The shared lookup for the tutor's own session: tutor_id = the logged-in tutor is part of it.
+    booked = own_tutor_session(session_id)
     if booked is None:
         abort(404)
 
@@ -3081,4 +3083,94 @@ def mark_session(session_id, outcome):
         return show(400)
 
     flash(f"Marked {MARK_LABELS[outcome]}.")
+    return redirect(url_for("tutor_home"))
+
+
+# ============================================================
+# Tutor cancelling (milestone 7, Budom's decisions)
+#   /tutor/sessions/<id>/cancel    GET shows a confirm page, POST cancels
+# A tutor can cancel their own upcoming session up to TUTOR_CANCEL_CUTOFF_HOURS before it starts. The minutes go
+# back to the family's package (the sessions_after_cancel trigger does that), the session is labeled 'tutor', and
+# the freed hour is taken off the tutor's calendar instead of reopening, so no other family books a time the tutor
+# just said they cannot do. The tutor can add the hour back when managing open times (step 4).
+# No reason is asked for: families see "Cancelled by the tutor" (milestone 6), and messaging comes in milestone 9.
+# ============================================================
+
+# Budom's decision 5: the same 24-hour line families have. Kept as its own number so either side can change alone.
+TUTOR_CANCEL_CUTOFF_HOURS = 24
+
+TUTOR_CANCEL_TOO_LATE_ERROR = (
+    f"This session starts in less than {TUTOR_CANCEL_CUTOFF_HOURS} hours, so it can't be cancelled here. Contact HSA."
+)
+
+
+def tutor_cancel_cutoff():
+    """The earliest start time a tutor can still cancel, as UTC text: TUTOR_CANCEL_CUTOFF_HOURS from now."""
+    return (utc_now() + timedelta(hours=TUTOR_CANCEL_CUTOFF_HOURS)).strftime(UTC_FORMAT)
+
+
+def tutor_cancel_allowed(session_row):
+    """True while the tutor can cancel: still upcoming and starting at least TUTOR_CANCEL_CUTOFF_HOURS from now."""
+    return session_row["status"] == "upcoming" and session_row["start_at"] >= tutor_cancel_cutoff()
+
+
+@app.route("/tutor/sessions/<int:session_id>/cancel", methods=["GET", "POST"])
+@role_required("tutor")
+def tutor_cancel_session(session_id):
+    booked = own_tutor_session(session_id)
+    if booked is None:
+        abort(404)
+
+    allowed = tutor_cancel_allowed(booked)
+    error = None
+    if not allowed:
+        error = CANCEL_NOT_UPCOMING_ERROR if booked["status"] != "upcoming" else TUTOR_CANCEL_TOO_LATE_ERROR
+
+    def show(message, status=200):
+        # The same confirm page families and parents use; only the words differ.
+        length = minutes_label(booked["minutes"])
+        return render_template(
+            "unlink_confirm.html",
+            heading=f"Cancel the session with {booked['student_first']} {booked['student_last']}?",
+            explanation=(
+                f"{boston_time(booked['start_at'])} (Boston time), {length}. "
+                f"The {length} go back to the family's package, and this time comes off the calendar."
+            ),
+            allowed=allowed, error=message, button="Cancel session",
+            action=url_for("tutor_cancel_session", session_id=session_id),
+        ), status
+
+    if request.method == "GET":
+        return show(error)
+    if not allowed:
+        # Checked again on submit: the confirm page may have been open past the 24-hour line.
+        return show(error, 400)
+
+    # Every rule is repeated inside the UPDATE (own session, still upcoming, 24 hours away), so a double click,
+    # a second tab, or a page left open past the line never cancels. The database also checks that the account
+    # cancelling as 'tutor' is this session's tutor (sessions_who_can_cancel).
+    with db.transaction() as con:
+        changed = con.execute(
+            """
+            UPDATE sessions SET status = 'cancelled', cancelled_by = 'tutor', cancelled_by_user = ?, cancelled_at = ?
+            WHERE id = ? AND tutor_id = ? AND status = 'upcoming' AND start_at >= ?
+            """,
+            (g.user["id"], utc_now().strftime(UTC_FORMAT), session_id, g.user["id"], tutor_cancel_cutoff()),
+        ).rowcount
+        if changed == 1:
+            # The cancel trigger just reopened this session's hours. Take them off the calendar instead.
+            # Only 'open' hours that overlap this session: a slot still covered by another live session stays booked.
+            con.execute(
+                """
+                UPDATE availability_slots SET status = 'removed'
+                WHERE tutor_id = ? AND status = 'open' AND start_at < ? AND end_at > ?
+                """,
+                (g.user["id"], booked["end_at"], booked["start_at"]),
+            )
+    if changed != 1:
+        allowed = False
+        latest = own_tutor_session(session_id)
+        return show(CANCEL_NOT_UPCOMING_ERROR if latest["status"] != "upcoming" else TUTOR_CANCEL_TOO_LATE_ERROR, 400)
+
+    flash("Cancelled. The hours went back to the family, and the time came off the calendar.")
     return redirect(url_for("tutor_home"))
