@@ -503,3 +503,65 @@ The student dashboard. Branch `milestone-6`, three steps, one commit each. Tests
 **Next**
 - Budom and I read this pull request before merging.
 - Milestone 7 (Budom): the tutor view, including meeting links and marking sessions.
+
+---
+
+## 2026-12-03 (Budom and Marcus, milestone 7)
+
+Milestone 7 was mine (Budom): the tutor view. I drove and made the design calls. Branch `milestone-7`, five commits (step 3 was split into 3a and 3b). Tests went from 1022 to 1159, all passing.
+
+**What I did**
+1. My schedule (`/tutor`): the tutor's own upcoming sessions and a line saying whether the profile is public, hidden, waiting for approval, or not approved. Tutors land here after logging in, and the nav has a My schedule link.
+2. Meeting links (`/tutor/sessions/<id>/link`): add, change, or remove the link on an upcoming online session. This is what makes the family's Join button work (milestone 6).
+3. (3a) Marking (`/tutor/sessions/<id>/mark/<outcome>`): a To mark section lists sessions that ended in the last 7 days and are not marked yet, each with Completed and Missed. A confirm page comes first, because a mark is final.
+4. (3b) Cancelling (`/tutor/sessions/<id>/cancel`): a Cancel link on upcoming sessions that start 24 or more hours from now, with a confirm page.
+5. Open times (`/tutor/times` and `/tutor/times/<date>`): a list of the next 28 days, and a page per day with a box for each hour. One Save adds and removes.
+
+**Decisions (mine)**
+- Tutors see a student's first and last name only. No emails or phone numbers, since many students are minors and messaging comes in milestone 9.
+- Meeting links can be added any time before the session ends, on online sessions only. A link must start with `https://`, name a real site, and have no `@` before the site name (a common phishing trick). An empty box removes the link.
+- Sessions are marked Completed or Missed only after they end, within 7 days, and a mark is final for the tutor. HSA fixes a wrong mark (milestone 8).
+- Missed keeps the hours used: no refund. If the tutor was the one who missed, HSA fixes it by hand.
+- Tutors can cancel up to 24 hours before the start, the same line families have. The hours go back to the family and the session reads "Cancelled by the tutor". No reason is asked for.
+- When a tutor cancels, the freed hour comes off the calendar instead of reopening, so no other family books a time the tutor just said is not possible. It can be added back on the open times page.
+- Open times: pick a day in the next 4 weeks, then check one-hour boxes in Boston time. Boxes run from 7 AM to 10 PM (the last hour ends at 11 PM).
+- One form per day: open hours start checked, booked hours are checked and locked, unchecking removes, checking adds. Hours that have already started are hidden.
+- Open hours can be removed any time. Booked hours cannot (cancel the session instead).
+- Step order: schedule, links, marking, cancelling, open times.
+- The database guards marks without looking at the clock (see the bug below). The time rules live in `app.py`.
+
+**Concepts I learned**
+- Checking ownership inside the lookup: every query has `tutor_id = ?` for the logged-in tutor, so another tutor's session is simply not found (404). Changing a number in the address shows nothing.
+- Repeating every rule inside the UPDATE itself (own session, still upcoming, the time line). A double click, a second tab, or a page left open too long changes nothing, and `rowcount` says whether the change really happened.
+- Database triggers as a second lock: a marked session can never be cancelled, so used hours can never be refunded by mistake, from any page or script.
+- Time zones: a Boston date and hour become UTC with `ZoneInfo`, which knows daylight saving time. Hours from 7 AM to 10 PM exist exactly once on every day, even on the two clock-change days.
+- Remembering what the page showed: the day form sends back which hours were open when it loaded, so an old copy of the page never removes an hour added somewhere else.
+- Sabotage checks can miss on purpose when two locks guard one rule. Breaking one still leaves the other holding, and that is fine.
+
+**Bugs found along the way**
+- Two clocks. The database trigger I first wanted ("only mark a session after it ends") used the database's clock, which is always the real time. The tests set the app's clock to June 2030 so dates never go stale, which means a "past" test session is years in the future to the database. The trigger refused every marking test. The fix: the database keeps the rules that need no clock, and `app.py` checks the time with `utc_now()` and repeats it inside the UPDATE.
+- A flaky test: one privacy check looked for the name "Dee" anywhere in a page, and the random CSRF token spelled "Dee" once in a few thousand runs. The test now blanks the token values before checking.
+- The commit check treats the ending of Zoom's real web address as one of its banned words, so examples use `meet.google.com` and `zoom.example.com` instead.
+- Sabotage checks found a test that never read the real page (the open times form), so it missed a broken hidden field. Two tests now load the page like a browser and send it back.
+
+**Shared files changed (for the pull request)**
+- `schema.sql`: two new triggers, `sessions_mark_only_from_upcoming` and `sessions_marked_cannot_be_cancelled`. Nothing else changed.
+- `templates/layout.html`: a My schedule nav link for tutors (addition only).
+- `app.py`: tutors land on `/tutor` after login, and `/dashboard` sends tutors there too.
+- Old tests updated to my decisions, none deleted:
+  - `tests/test_login.py` and `tests/test_dashboard.py`: tutors land on `/tutor` instead of the home page.
+  - `tests/test_permissions.py`: CSRF token values are blanked before the "Dee" check (the flaky test above).
+  - `tests/test_dashboard.py`: five tests used to add a past session as completed and then cancel it, which the database now refuses. They use a new helper, `add_cancelled_session`, that adds the same cancelled row directly.
+  - `tests/test_tutor_view.py`: one link test used to switch a session straight from cancelled to completed. It now brings the session back to upcoming first.
+
+**Known gaps (later)**
+- A session that ends without a mark for 7 days stays "Ended" for the family until HSA marks it (milestone 8).
+- Families are not told when a tutor cancels, beyond the dashboard. That needs email.
+- The tutor's cancel confirm page has a "Back to Account" link (it shares a page with family cancelling) where "Back to my schedule" would fit better.
+- The family cancel save (milestone 5) checks the status again inside its UPDATE but not the 24-hour line. The tutor cancel save checks both. Worth matching.
+- Open times are one day at a time. No weekly repeating pattern yet.
+- The seed data has no ended, unmarked sessions, so trying To mark needs one added by hand.
+
+**Next**
+- Marcus and I read the pull request before merging.
+- Milestone 8 (mine): the admin view, including fixing wrong marks and the tutor no-show case.
