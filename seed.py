@@ -210,6 +210,8 @@ def main():
         ("Liam", "Science Tutoring (5 hours)"), ("Maya", "Language Tutoring (5 hours)"),
         ("Ethan", "SAT Private Tutoring (10 hours)"), ("Ava", "Math Tutoring (5 hours)"),
         ("Lucas", "Free Consultation"),
+        # Sofia (Paula's child, no login of her own) has a package too, so a parent's message thread can be tried.
+        ("Sofia", "Math Tutoring (5 hours)"),
     ]
     purchases = {}
     for n, (student, package_name) in enumerate(purchases_plan, start=1):
@@ -257,6 +259,7 @@ def main():
                  status="completed", location="Lamont Library, Room 210")
     book("Jordan", "Zoe", "Writing Tutoring (5 hours)", today - timedelta(days=2), 16, status="missed")
     book("Avery", "Lucas", "Free Consultation", today - timedelta(days=1), 16, minutes=15, status="completed")
+    book("Avery", "Sofia", "Math Tutoring (5 hours)", today - timedelta(days=5), 16, status="completed")
 
     # Upcoming sessions.
     book("Avery", "Ella", "SAT Private Tutoring (10 hours)", today + timedelta(days=1), 17)
@@ -287,12 +290,49 @@ def main():
             (session_id, direction, rating, comment),
         )
 
+    # --- Messages (milestone 9): two sample threads, both between people who have a booking together ---
+    # Each thread is a list of (who sent it, how many hours ago, text). The database checks that a booking exists
+    # and that every sender belongs in the thread.
+    sample_threads = [
+        (students["Ella"], tutors["Avery"], [
+            (students["Ella"], 26, "Hi Avery, could the next session focus on the reading section? Those questions take me the longest."),
+            (tutors["Avery"], 24, "Sure. Bring a practice test that is already done, and the session can cover the missed questions."),
+            (students["Ella"], 3, "Sounds good, thanks!"),
+        ]),
+        (students["Sofia"], tutors["Avery"], [
+            (parent_id, 50, "Hello, this is Sofia's mom. How did the first session go?"),
+            (tutors["Avery"], 47, "It went well. Sofia is solid on fractions. Next time is ratios.\nShe should finish page 12 before then."),
+        ]),
+    ]
+    for student_id, tutor_id, lines in sample_threads:
+        first_at = (datetime.now(timezone.utc) - timedelta(hours=lines[0][1])).strftime(UTC_FORMAT)
+        thread_id = db.execute(
+            "INSERT INTO conversations (student_id, tutor_id, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (student_id, tutor_id, first_at, first_at),
+        )
+        # last_own: each sender's newest message in this thread, for the read markers below.
+        last_own = {}
+        for sender_id, hours_ago, body in lines:
+            sent_at = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).strftime(UTC_FORMAT)
+            last_own[sender_id] = db.execute(
+                "INSERT INTO messages (conversation_id, sender_id, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (thread_id, sender_id, body, sent_at, sent_at),
+            )
+        # Writing a message means having read the thread up to it, so each sender's marker sits on their own
+        # newest message. Anything after it is new for them: here, Ella's last reply for Avery, and Avery's reply
+        # for Paula, so the "Messages (1)" nav count can be tried right away.
+        for sender_id, message_id in last_own.items():
+            db.execute(
+                "INSERT INTO conversation_reads (conversation_id, user_id, last_read_message_id) VALUES (?, ?, ?)",
+                (thread_id, sender_id, message_id),
+            )
+
     # --- Summary, printed so it is clear the seed worked ---
     for table in ["users", "tutor_profiles", "subjects", "tutor_subjects", "availability_slots",
                   "packages", "package_tutors", "purchases", "sessions", "reviews", "parent_students",
                   "student_profiles", "student_intake", "student_intake_subjects", "failed_logins",
                   "signup_attempts", "link_codes", "link_code_failures",
-                  "login_setup_codes"]:
+                  "login_setup_codes", "conversations", "messages", "conversation_reads"]:
         count = db.query(f"SELECT count(*) AS n FROM {table}", one=True)["n"]  # table names come from the list above, never from user input
         print(f"{table:24} {count}")
 

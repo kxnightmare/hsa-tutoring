@@ -565,3 +565,81 @@ Milestone 7 was mine (Budom): the tutor view. I drove and made the design calls.
 **Next**
 - Marcus and I read the pull request before merging.
 - Milestone 8 (mine): the admin view, including fixing wrong marks and the tutor no-show case.
+
+---
+
+## 2026-12-03 (Marcus, milestone 9 started)
+
+**Who owns it**
+- Milestone 9 (messaging) is mine. The split table says "whoever is free first", and my milestones 3, 5, and 6 are done while Budom works on milestone 8.
+- Milestone 10 gets split into owned pieces once 8 and 9 are merged.
+
+**Decisions**
+- A student and a tutor can only message each other after at least one booking, so strangers cannot message students (many are minors). Any booking counts, even a cancelled one, since that is when a family most needs to reschedule.
+- One thread per student and tutor. Parents read and write in their child's threads while their link is active.
+- Messages are a permanent record: never edited or deleted.
+
+**Plan**
+1. Database tables and rules (`conversations`, `messages`).
+2. A Messages inbox and a conversation page with a send form.
+3. Unread counts in the nav, and Message links from the dashboard and the tutor schedule.
+
+---
+
+## 2026-12-03 (Marcus, milestone 9 done)
+
+Messaging, reload-based. Branch `milestone-9`, three steps, one commit each. Tests went from 1162 to 1244, all passing.
+
+**What I did**
+1. Database tables and rules: `conversations` (one thread per student and tutor) and `messages`. A thread can only start after a booking, only the people in it can write, and messages can never be edited or deleted.
+2. The pages: `/messages` (the inbox, newest thread first, plus a "Start a conversation" list) and `/messages/<student_id>/<tutor_id>` (one conversation with a send form). A Messages link in the nav for students, parents, and tutors.
+3. Unread counts and Message links: a `conversation_reads` table keeps how far each person has read, the nav shows "Messages (N)", the inbox marks threads New, and Message links sit on the dashboard's My tutors list and on the tutor schedule.
+
+**Decisions**
+- Messaging opens only after at least one booking between the student and the tutor, so strangers cannot message students (many are minors). Any booking counts, even a cancelled one, since that is when a family most needs to reschedule.
+- One thread per student and tutor. The student's parents read and write in the same thread while their link is active, so the family side always sees everything.
+- Messages are a permanent record: no editing or deleting, enforced by the database.
+- The conversation address is the pair itself, so a thread that does not exist yet still has a page. The first message creates the thread and the message together, or neither.
+- New threads start from the inbox's "Start a conversation" list, and from the Message links.
+- Tutors see a parent as "Name (parent)". The reader's own messages say "Me". Tutors appear by their public name, the same as on the directory. No emails or phone numbers anywhere.
+- A conversation shows the newest 100 messages, oldest at the top, with a note when older ones exist.
+- At most 30 messages per hour per person, counted across all threads.
+- The nav counts threads with something new, not single messages. Each person has their own read marker, so a parent reading a reply does not hide it from the student.
+- Admins get no messaging pages: reading message logs belongs to the admin view (milestone 8).
+
+**Concepts I learned**
+- LEFT JOIN keeps rows that have no match (pairs with no thread yet) and fills the missing columns with NULL.
+- `ON CONFLICT ... DO NOTHING` and `DO UPDATE` ("upsert"): add a row, or use or change the one already there, in one statement. Two people starting the same thread at once both end up in one thread.
+- A context processor gives every template a value, which is how the nav count shows on every page.
+- Jinja escapes message text automatically, and `white-space: pre-line` keeps line breaks without ever allowing HTML.
+- HTTP 429 means "too many requests", used for the send limit.
+
+**Bugs found along the way**
+- `schema.sql` drops every table before rebuilding, and the new tables were missing from that list, so reseeding crashed. The seed test caught it.
+- The usual "touch updated_at" trigger would have overwritten a thread's time with the real clock, so threads could have sorted by when they were touched instead of by their newest message. `conversations` has no touch trigger; the newest message sets the time.
+- The commit check blocked a second-person label for the reader's own messages (and some sample chat lines), since committed files stay in my voice. The label became "Me".
+- Tests met the two clocks again: the database only allows a future session in an open slot by the real clock, and test time is 2030. Those tests book real open slots and move the test clock forward instead.
+- Sabotage checks found three tests too weak to fail: the per-person send limit (the flood happened to be in thread 1), marking read (only one message, so oldest and newest were the same), and moving the read marker forward (never re-opened after a new reply). All three now fail when the code breaks.
+- Two sabotage survivors are left on purpose as two locks on one rule: the student-role trigger (the booking rule already implies it) and the app's null-byte check (the database refuses it too).
+
+**Shared files changed (for the pull request)**
+- `schema.sql`: three new tables (`conversations`, `messages`, `conversation_reads`), their triggers, and their DROP lines. Nothing else changed.
+- `seed.py`: Sofia has a package and a past session with Avery, plus two sample threads and read markers.
+- `templates/layout.html`: a Messages nav link with the unread count (addition only).
+- `templates/dashboard.html`: a Message link in My tutors (addition only).
+- `templates/tutor_home.html` (milestone 7): a Message link on each upcoming and To mark session (addition only).
+- `static/styles.css`: additions only.
+- `tests/test_tables.py`: the list of every table now includes the three new ones.
+
+**Known gaps (later)**
+- No email when a message arrives, so someone only sees it on their next visit. Needs email.
+- Admins cannot read message logs yet (milestone 8).
+- Families and tutors cannot scroll back past the newest 100 messages.
+- A family can still write to a tutor whose account was deactivated, and nobody will read it.
+- Opening a thread counts as reading it, even without scrolling down.
+- No way to report or block someone from a thread.
+- The send limit is per account, not per computer.
+
+**Next**
+- Budom and I read this pull request before merging.
+- Milestone 10 (security pass, README, CS50 design notes) gets split into owned pieces once milestones 8 and 9 are merged.

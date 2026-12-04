@@ -1,0 +1,57 @@
+{#
+  messages_inbox.html: every conversation the logged-in student, parent, or tutor can see (milestone 9).
+  Receives: threads (pairs with messages, newest first: student_id, tutor_id, student_first, student_last,
+            tutor_name, last_at, preview, has_new), can_start (pairs with a booking but no thread yet, same names),
+            and show_student (True for parents and tutors, who need to see which student a thread is about).
+  Only pairs from message_pairs() in app.py ever reach this page.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Messages | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Messages</h1>
+
+    {% if threads %}
+        <ul class="thread-list">
+            {% for item in threads %}
+                <li>
+                    <a href="{{ url_for('conversation', student_id=item.student_id, tutor_id=item.tutor_id) }}">
+                        {# A tutor sees the student's name. A family sees the tutor's public name, and a parent
+                           also sees which child the thread is for. #}
+                        {% if g.user.role == "tutor" %}
+                            {{ item.student_first }} {{ item.student_last }}
+                        {% else %}
+                            {{ item.tutor_name }}{% if show_student %} <span class="muted">· for {{ item.student_first }}</span>{% endif %}
+                        {% endif %}
+                    </a>
+                    {# New: a message from someone else since this person last opened the thread. #}
+                    {% if item.has_new %}<strong class="new-label">New</strong>{% endif %}
+                    <span class="muted">· {{ item.last_at | boston_time }}</span>
+                    <p class="thread-preview">{{ item.preview }}</p>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">No messages yet.</p>
+    {% endif %}
+
+    {# Everyone this person can message but has not yet: any student and tutor with at least one booking. #}
+    {% if can_start %}
+        <h2>Start a conversation</h2>
+        <ul class="session-list">
+            {% for item in can_start %}
+                <li>
+                    {% if g.user.role == "tutor" %}
+                        {{ item.student_first }} {{ item.student_last }}
+                    {% else %}
+                        {{ item.tutor_name }}{% if show_student %} <span class="muted">· for {{ item.student_first }}</span>{% endif %}
+                    {% endif %}
+                    <a class="child-action" href="{{ url_for('conversation', student_id=item.student_id, tutor_id=item.tutor_id) }}">Message</a>
+                </li>
+            {% endfor %}
+        </ul>
+    {% elif not threads %}
+        <p class="muted">Messaging opens once a session has been booked.</p>
+    {% endif %}
+{% endblock %}

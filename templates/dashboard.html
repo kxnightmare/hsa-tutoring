@@ -67,6 +67,11 @@
                     {% else %}
                         <span class="muted">· Not taking bookings right now</span>
                     {% endif %}
+                    {# Message (milestone 9): every tutor listed here has a session with this student, so the thread
+                       always opens. Admins read messages in the admin view instead, so they get no link. #}
+                    {% if g.user.role in ("student", "parent") %}
+                        <a class="child-action" href="{{ url_for('conversation', student_id=student.id, tutor_id=tutor.tutor_id) }}">Message</a>
+                    {% endif %}
                 </li>
             {% endfor %}
         </ul>

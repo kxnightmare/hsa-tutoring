@@ -4,6 +4,7 @@
             upcoming (each with id, start_at, minutes, type, location, has_link, can_cancel, student_first, student_last),
             to_mark (ended sessions waiting for a mark: id, start_at, minutes, student_first, student_last),
             mark_labels (outcome word to label), and mark_window_days.
+            Both session lists also carry student_id and can_message, for the Message link (milestone 9).
   Only the tutor's own sessions ever reach this page (see tutor_home in app.py).
 #}
 {% extends "layout.html" %}
@@ -43,6 +44,10 @@
                     {% for outcome, label in mark_labels.items() %}
                         <a class="child-action" href="{{ url_for('mark_session', session_id=item.id, outcome=outcome) }}">{{ label }}</a>
                     {% endfor %}
+                    {# Message (milestone 9): hidden for a deactivated student, whose thread cannot be opened. #}
+                    {% if item.can_message %}
+                        <a class="child-action" href="{{ url_for('conversation', student_id=item.student_id, tutor_id=g.user.id) }}">Message</a>
+                    {% endif %}
                 </li>
             {% endfor %}
         </ul>
@@ -66,6 +71,10 @@
                     {# Cancel shows only while the session is 24 or more hours away; the page checks again. #}
                     {% if item.can_cancel %}
                         <a class="child-action" href="{{ url_for('tutor_cancel_session', session_id=item.id) }}">Cancel</a>
+                    {% endif %}
+                    {# Message (milestone 9): hidden for a deactivated student, whose thread cannot be opened. #}
+                    {% if item.can_message %}
+                        <a class="child-action" href="{{ url_for('conversation', student_id=item.student_id, tutor_id=g.user.id) }}">Message</a>
                     {% endif %}
                 </li>
             {% endfor %}

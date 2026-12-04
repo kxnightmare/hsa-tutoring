@@ -1,0 +1,54 @@
+{#
+  conversation.html: one thread between a student and a tutor, plus the send form (milestone 9).
+  Receives: pair (student_id, tutor_id, student_first, student_last, tutor_name),
+            messages (oldest first: body, created_at, sender label, mine), has_older and shown_limit (for the
+            "older messages" note), error (one message, or None), typed (the text to put back in the box),
+            max_length, is_tutor, and show_student.
+  Message text is shown with Jinja's automatic escaping, so anything typed (even HTML) appears as plain text.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Messages | HSA Tutoring{% endblock %}
+
+{% block main %}
+    {% if is_tutor %}
+        <h1>{{ pair.student_first }} {{ pair.student_last }}</h1>
+    {% else %}
+        <h1>{{ pair.tutor_name }}</h1>
+        {% if show_student %}<p class="muted">About {{ pair.student_first }}. Parents and the student see the same messages.</p>{% endif %}
+    {% endif %}
+
+    {% if has_older %}
+        <p class="muted">Showing the latest {{ shown_limit }} messages.</p>
+    {% endif %}
+
+    {% if messages %}
+        <ol class="message-list">
+            {% for message in messages %}
+                <li class="message{% if message.mine %} message-mine{% endif %}"{% if loop.last %} id="latest"{% endif %}>
+                    <p class="message-meta"><strong>{{ message.sender }}</strong> <span class="muted">· {{ message.created_at | boston_time }}</span></p>
+                    {# white-space: pre-line (styles.css) keeps the writer's line breaks without allowing any HTML. #}
+                    <p class="message-body">{{ message.body }}</p>
+                </li>
+            {% endfor %}
+        </ol>
+    {% else %}
+        <p class="muted" id="latest">No messages yet. Write the first one below.</p>
+    {% endif %}
+
+    {% if error %}
+        <p class="form-error" role="alert" id="body-errors">{{ error }}</p>
+    {% endif %}
+
+    <form class="auth-form message-form" method="post" action="{{ url_for('conversation', student_id=pair.student_id, tutor_id=pair.tutor_id) }}" novalidate>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label for="body">Message</label>
+        <p class="form-hint" id="body-hint">Messages cannot be edited or deleted after sending. New replies show up when the page is reloaded.</p>
+        <textarea id="body" name="body" rows="4" maxlength="{{ max_length }}"
+                  aria-describedby="body-hint{% if error %} body-errors{% endif %}"
+                  {%- if error %} aria-invalid="true"{% endif %}>{{ typed }}</textarea>
+        <button type="submit">Send</button>
+    </form>
+
+    <p class="muted"><a href="{{ url_for('messages_inbox') }}">Back to messages</a></p>
+{% endblock %}
