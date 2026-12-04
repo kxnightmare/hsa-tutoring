@@ -248,7 +248,7 @@ class TestSending(MessagingPagesTestCase):
         # undone too. message_pairs is replaced so Paula (not Sam's parent) reaches the save step for Sam's thread.
         pair = self.rows(
             "SELECT 1 AS student_id, 8 AS tutor_id, 'Sam' AS student_first, 'Lee' AS student_last, "
-            "'Ada L' AS tutor_name, NULL AS conversation_id"
+            "'Ada L' AS tutor_name, NULL AS conversation_id, 0 AS has_new"
         )
         with patch("app.message_pairs", return_value=pair):
             response = self.send(self.browser("paula@example.edu"), 1, 8, "Not my child")
@@ -411,6 +411,117 @@ class TestInbox(MessagingPagesTestCase):
         self.assertTrue(preview.endswith("..."))
         self.assertLessEqual(len(preview), PREVIEW_LENGTH + 3)
         self.assertEqual(message_preview("x" * PREVIEW_LENGTH), "x" * PREVIEW_LENGTH)
+
+
+class TestUnread(MessagingPagesTestCase):
+    """Step 3: the nav count (threads with something new) and the inbox's New label. Each person reads separately."""
+
+    def nav_label(self, email):
+        """The Messages link text in the nav, like 'Messages' or 'Messages (2)'."""
+        html = self.html(email, "/tutors")
+        return re.search(r'href="/messages">([^<]*)</a>', html).group(1)
+
+    def test_a_reply_shows_as_new_until_opened(self):
+        self.send(self.browser("ada@example.edu"), 1, 8, "Hello Sam")
+        self.assertEqual(self.nav_label("sam@example.edu"), "Messages (1)")
+        self.assertIn('class="new-label">New<', self.html("sam@example.edu", "/messages"))
+        # Looking at the inbox alone does not count as reading the thread.
+        self.assertEqual(self.nav_label("sam@example.edu"), "Messages (1)")
+        self.html("sam@example.edu", "/messages/1/8")
+        self.assertEqual(self.nav_label("sam@example.edu"), "Messages")
+        self.assertNotIn('class="new-label"', self.html("sam@example.edu", "/messages"))
+
+    def test_own_messages_are_never_new(self):
+        self.send(self.browser("sam@example.edu"), 1, 8, "From Sam")
+        self.assertEqual(self.nav_label("sam@example.edu"), "Messages")
+        self.assertEqual(self.nav_label("ada@example.edu"), "Messages (1)")
+
+    def test_each_person_reads_separately(self):
+        # Sam reading Ada's reply does not hide it from Rob (Sam's parent), as Marcus decided.
+        self.send(self.browser("ada@example.edu"), 1, 8, "Hello family")
+        self.html("sam@example.edu", "/messages/1/8")
+        self.assertEqual(self.nav_label("sam@example.edu"), "Messages")
+        self.assertEqual(self.nav_label("rob@example.edu"), "Messages (1)")
+
+    def test_counts_threads_not_messages(self):
+        for text in ["One", "Two", "Three"]:
+            self.send(self.browser("ada@example.edu"), 5, 8, text)
+        self.assertEqual(self.nav_label("paula@example.edu"), "Messages (1)")
+        self.send(self.browser("ben@example.edu"), 7, 9, "From Ben")
+        self.assertEqual(self.nav_label("paula@example.edu"), "Messages (2)")
+
+    def test_a_newer_message_after_reading_is_new_again(self):
+        self.send(self.browser("ada@example.edu"), 1, 8, "First")
+        self.html("sam@example.edu", "/messages/1/8")
+        self.send(self.browser("ada@example.edu"), 1, 8, "Second")
+        self.assertEqual(self.nav_label("sam@example.edu"), "Messages (1)")
+        # Opening the thread again moves the marker forward, so it is read again.
+        self.html("sam@example.edu", "/messages/1/8")
+        self.assertEqual(self.nav_label("sam@example.edu"), "Messages")
+
+    def test_reading_counts_up_to_the_newest_message_only(self):
+        self.send(self.browser("ada@example.edu"), 1, 8, "First")
+        self.send(self.browser("ada@example.edu"), 1, 8, "Second")
+        self.html("sam@example.edu", "/messages/1/8")
+        newest = self.db_value("SELECT max(id) FROM messages")
+        self.assertEqual(
+            self.db_value("SELECT last_read_message_id FROM conversation_reads WHERE user_id = 1"), newest
+        )
+
+    def test_the_page_shows_the_count_already_updated(self):
+        # The count in the nav of the conversation page itself already leaves out the thread being read.
+        self.send(self.browser("ada@example.edu"), 1, 8, "Hello")
+        html = self.html("sam@example.edu", "/messages/1/8")
+        self.assertIn('href="/messages">Messages</a>', html)
+
+    def test_a_parent_whose_link_ended_stops_counting_that_thread(self):
+        self.send(self.browser("ben@example.edu"), 7, 9, "Hello")
+        self.assertEqual(self.nav_label("paula@example.edu"), "Messages (1)")
+        self.run_sql("UPDATE parent_students SET status = 'removed' WHERE parent_id = 4 AND student_id = 7")
+        self.assertEqual(self.nav_label("paula@example.edu"), "Messages")
+
+    def test_admins_and_visitors_get_no_count(self):
+        self.send(self.browser("sam@example.edu"), 1, 8, "Hello")
+        self.assertNotIn("Messages", self.html("admin@example.edu", "/tutors"))
+        self.assertNotIn('href="/messages"', app.test_client().get("/tutors").get_data(as_text=True))
+
+
+class TestMessageButtons(MessagingPagesTestCase):
+    """Step 3: Message links on the dashboard's My tutors list and on the tutor's schedule."""
+
+    def test_dashboard_my_tutors_links_to_the_thread(self):
+        html = self.dashboard()  # Sam's dashboard, as Sam
+        section = html.split('id="my-tutors"', 1)[1]
+        self.assertIn('href="/messages/1/8">Message</a>', section)
+        parent_view = self.dashboard("paula@example.edu", 5)
+        self.assertIn('href="/messages/5/8">Message</a>', parent_view.split('id="my-tutors"', 1)[1])
+
+    def test_dashboard_link_opens(self):
+        self.assertEqual(self.page("sam@example.edu", "/messages/1/8").status_code, 200)
+        self.assertEqual(self.page("paula@example.edu", "/messages/5/8").status_code, 200)
+
+    def test_admins_get_no_message_link_on_a_dashboard(self):
+        self.assertNotIn("/messages/", self.dashboard("admin@example.edu", 1))
+
+    def test_tutor_schedule_links_upcoming_and_to_mark_sessions(self):
+        self.booked(slot="S1")  # Sam, upcoming with Ada (2 days ahead)
+        self.booked("paula@example.edu", 5, "EDGE", purchase_id="3")  # Maya, 12 hours ahead
+        # 14 hours later, Maya's session has ended (To mark) and Sam's is still upcoming.
+        with patch("app.utc_now", return_value=NOW + timedelta(hours=14)):
+            html = self.html("ada@example.edu", "/tutor")
+        upcoming = html.split('id="upcoming"', 1)[1]
+        to_mark = html.split('id="to-mark"', 1)[1].split('id="upcoming"', 1)[0]
+        self.assertIn('href="/messages/1/8">Message</a>', upcoming)
+        self.assertIn('href="/messages/5/8">Message</a>', to_mark)
+
+    def test_no_message_link_for_a_deactivated_student(self):
+        # Dee's upcoming session was booked (in Ada's open S7 hour) before her account was deactivated.
+        self.run_sql("UPDATE users SET status = 'active' WHERE id = 3")
+        self.add_session(at(days=3, hours=8), status="upcoming", student_id=3, purchase_id=5)
+        self.run_sql("UPDATE users SET status = 'deactivated' WHERE id = 3")
+        html = self.html("ada@example.edu", "/tutor")
+        self.assertIn("Dee", html)
+        self.assertNotIn('href="/messages/3/8"', html)
 
 
 if __name__ == "__main__":

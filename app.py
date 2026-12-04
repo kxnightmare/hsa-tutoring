@@ -2851,7 +2851,8 @@ def tutor_home():
         SELECT sessions.id, sessions.start_at, sessions.minutes, sessions.type, sessions.location,
                sessions.meeting_link IS NOT NULL AS has_link,
                sessions.start_at >= ? AS can_cancel,
-               students.first_name AS student_first, students.last_name AS student_last
+               students.first_name AS student_first, students.last_name AS student_last,
+               sessions.student_id, students.status <> 'deactivated' AS can_message
         FROM sessions
         JOIN users AS students ON students.id = sessions.student_id
         WHERE sessions.tutor_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
@@ -2861,6 +2862,9 @@ def tutor_home():
         (tutor_cancel_cutoff(), tutor_id, utc_now().strftime(UTC_FORMAT)),
     )
 
+    # Both lists carry student_id and can_message for the Message link (milestone 9). can_message uses the same rule
+    # as message_pairs: a deactivated student's thread cannot be opened, so no link is shown for them.
+
     # To mark: this tutor's sessions that have ended within the last MARK_WINDOW_DAYS days and are still
     # 'upcoming' (not marked yet). Oldest first, because those are the closest to leaving the list.
     # mark_window_start gives the same window mark_allowed uses, so the list and the save always agree.
@@ -2868,7 +2872,8 @@ def tutor_home():
     to_mark = db.query(
         """
         SELECT sessions.id, sessions.start_at, sessions.minutes,
-               students.first_name AS student_first, students.last_name AS student_last
+               students.first_name AS student_first, students.last_name AS student_last,
+               sessions.student_id, students.status <> 'deactivated' AS can_message
         FROM sessions
         JOIN users AS students ON students.id = sessions.student_id
         WHERE sessions.tutor_id = ? AND sessions.status = 'upcoming' AND sessions.end_at <= ? AND sessions.end_at > ?
@@ -3396,13 +3401,24 @@ MESSAGE_NOT_SENT_ERROR = "This message could not be sent. Reload the page and tr
 # {where} is filled in by message_pairs() with one of two fixed conditions (never with anything a visitor typed).
 # LEFT JOIN keeps pairs with no conversation yet: their conversation columns come back empty (NULL).
 # The two inner SELECTs find the thread's newest message (by id, which only ever grows) for the inbox preview.
+# has_new (step 3) is 1 when the thread has a message from someone else that is newer than this person's read
+# marker (conversation_reads). No marker yet counts as 0, so every message from others is new. The two ? marks
+# in it are the logged-in person's id, which is why message_pairs() puts that id first in the parameters.
 MESSAGE_PAIRS_SQL = f"""
     SELECT sessions.student_id, sessions.tutor_id,
            students.first_name AS student_first, students.last_name AS student_last,
            {PUBLIC_NAME_SQL} AS tutor_name,
            conversations.id AS conversation_id, conversations.updated_at,
            (SELECT body FROM messages WHERE conversation_id = conversations.id ORDER BY id DESC LIMIT 1) AS last_body,
-           (SELECT created_at FROM messages WHERE conversation_id = conversations.id ORDER BY id DESC LIMIT 1) AS last_at
+           (SELECT created_at FROM messages WHERE conversation_id = conversations.id ORDER BY id DESC LIMIT 1) AS last_at,
+           EXISTS (
+               SELECT 1 FROM messages
+               WHERE messages.conversation_id = conversations.id AND messages.sender_id <> ?
+                 AND messages.id > COALESCE(
+                     (SELECT last_read_message_id FROM conversation_reads
+                      WHERE conversation_reads.conversation_id = conversations.id AND conversation_reads.user_id = ?),
+                     0)
+           ) AS has_new
     FROM sessions
     JOIN users AS students ON students.id = sessions.student_id
     JOIN users ON users.id = sessions.tutor_id
@@ -3435,16 +3451,18 @@ def message_pairs(student_id=None, tutor_id=None):
     A student or parent: the pairs of the students from message_student_ids().
     Both pages use this one function, so the inbox and the conversation page can never disagree about access.
     """
+    # The ? marks are filled in order: first the two in has_new (both the logged-in person's id), then WHERE's.
+    me = g.user["id"]
     if g.user["role"] == "tutor":
         where = "sessions.tutor_id = ? AND students.status <> 'deactivated'"
-        params = [g.user["id"]]
+        params = [me, me, me]
     else:
         ids = message_student_ids()
         if not ids:
             return []
         # One ? per student id, like "sessions.student_id IN (?, ?)". Only the count of ?s comes from Python.
         where = f"sessions.student_id IN ({', '.join('?' * len(ids))})"
-        params = list(ids)
+        params = [me, me] + list(ids)
 
     # Narrow to one pair when the conversation page asks about it.
     if student_id is not None:
@@ -3486,6 +3504,36 @@ def messages_sent_last_hour(user_id):
         "SELECT count(*) AS n FROM messages WHERE sender_id = ? AND created_at > ?", (user_id, since), one=True
     )
     return row["n"]
+
+
+def mark_read(conversation_id, message_id):
+    """Move the logged-in person's read marker in this thread up to message_id (never backwards).
+
+    The first visit adds the marker. Later visits move it forward only when there is something newer, so an old
+    page (or a second browser tab) can never make read messages count as new again. ON CONFLICT ... DO UPDATE is
+    SQLite's "add it, or change the existing row" in one statement.
+    """
+    now = utc_now().strftime(UTC_FORMAT)
+    db.execute(
+        """
+        INSERT INTO conversation_reads (conversation_id, user_id, last_read_message_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (conversation_id, user_id) DO UPDATE
+            SET last_read_message_id = excluded.last_read_message_id, updated_at = excluded.updated_at
+            WHERE excluded.last_read_message_id > conversation_reads.last_read_message_id
+        """,
+        (conversation_id, g.user["id"], message_id, now, now),
+    )
+
+
+# A "context processor" adds values to every page's template, so layout.html can show the nav count everywhere.
+@app.context_processor
+def unread_messages_count():
+    """unread_threads: how many of the logged-in person's threads have something new (Marcus's decision: threads,
+    not single messages). 0 for visitors and admins, who have no Messages link."""
+    if g.get("user") is None or g.user["role"] not in ("student", "parent", "tutor"):
+        return {"unread_threads": 0}
+    return {"unread_threads": sum(1 for pair in message_pairs() if pair["has_new"])}
 
 
 @app.route("/messages")
@@ -3548,6 +3596,10 @@ def conversation(student_id, tutor_id):
                 (pair["conversation_id"],),
             )
             has_older = len(rows) > MESSAGES_SHOWN
+            # Opening the thread counts as reading it, up to the newest message (always on the page, since the
+            # page shows the newest ones).
+            if rows:
+                mark_read(pair["conversation_id"], rows[0]["id"])
             # Keep the newest MESSAGES_SHOWN, then flip them so the oldest is at the top, like a chat.
             for row in reversed(rows[:MESSAGES_SHOWN]):
                 sender = dict(row, id=row["sender_id"])

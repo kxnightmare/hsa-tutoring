@@ -211,5 +211,65 @@ class TestThreadOrder(MessagingTestCase):
         self.assertEqual(self.value("SELECT updated_at FROM conversations WHERE id = ?", (thread,)), before)
 
 
+ADD_READ = "INSERT INTO conversation_reads (conversation_id, user_id, last_read_message_id) VALUES (?, ?, ?)"
+
+
+class TestReadMarkers(MessagingTestCase):
+    """conversation_reads (step 3): one marker per person per thread, only moving forward."""
+
+    def setUp(self):
+        super().setUp()
+        self.thread = self.booked_thread()
+        self.first = self.send(self.thread, 2, "One")
+        self.second = self.send(self.thread, 1, "Two")
+        # A second thread (student 3 with tutor 1) with its own message, for "wrong thread" checks.
+        self.db.execute("INSERT INTO purchases (student_id, package_id, minutes_purchased) VALUES (3, 1, 300)")
+        self.book(student=3, purchase=2, start="2025-01-08T21:00:00Z")
+        self.other_thread = self.open_thread(student=3)
+        self.other_message = self.send(self.other_thread, 3, "Elsewhere")
+
+    def marker(self, user):
+        return self.value(
+            "SELECT last_read_message_id FROM conversation_reads WHERE conversation_id = ? AND user_id = ?",
+            (self.thread, user),
+        )
+
+    def test_people_in_the_thread_get_markers(self):
+        for user in (2, 1, 4):  # the student, the tutor, the actively linked parent
+            with self.subTest(user=user):
+                self.db.execute(ADD_READ, (self.thread, user, self.second))
+        self.assertEqual(self.value("SELECT count(*) FROM conversation_reads"), 3)
+
+    def test_outsiders_get_no_marker(self):
+        for user in (3, 5, 6, 7):  # another student, another tutor, an admin, a parent whose link ended
+            with self.subTest(user=user):
+                self.assertRejected(ADD_READ, (self.thread, user, self.second))
+
+    def test_marker_must_point_into_its_own_thread(self):
+        self.assertRejected(ADD_READ, (self.thread, 2, self.other_message))
+        self.assertRejected(ADD_READ, (self.thread, 2, 999))
+
+    def test_one_marker_per_person_per_thread(self):
+        self.db.execute(ADD_READ, (self.thread, 2, self.first))
+        self.assertRejected(ADD_READ, (self.thread, 2, self.second))
+
+    def test_marker_moves_forward_only(self):
+        self.db.execute(ADD_READ, (self.thread, 2, self.first))
+        self.db.execute("UPDATE conversation_reads SET last_read_message_id = ? WHERE user_id = 2", (self.second,))
+        self.assertEqual(self.marker(2), self.second)
+        self.assertRejected("UPDATE conversation_reads SET last_read_message_id = ? WHERE user_id = 2", (self.first,))
+        self.assertEqual(self.marker(2), self.second)
+
+    def test_marker_cannot_move_to_another_thread_or_person(self):
+        self.db.execute(ADD_READ, (self.thread, 2, self.first))
+        self.assertRejected("UPDATE conversation_reads SET last_read_message_id = ? WHERE user_id = 2", (self.other_message,))
+        self.assertRejected("UPDATE conversation_reads SET conversation_id = ? WHERE user_id = 2", (self.other_thread,))
+        self.assertRejected("UPDATE conversation_reads SET user_id = 1 WHERE user_id = 2")
+
+    def test_never_deleted(self):
+        self.db.execute(ADD_READ, (self.thread, 2, self.first))
+        self.assertRejected("DELETE FROM conversation_reads")
+
+
 if __name__ == "__main__":
     unittest.main()

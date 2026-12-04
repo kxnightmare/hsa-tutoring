@@ -21,6 +21,7 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS conversation_reads;
 DROP TABLE IF EXISTS messages;
 DROP TABLE IF EXISTS conversations;
 DROP TABLE IF EXISTS login_setup_codes;
@@ -1740,4 +1741,78 @@ AFTER INSERT ON messages
 FOR EACH ROW
 BEGIN
     UPDATE conversations SET updated_at = max(updated_at, NEW.created_at) WHERE id = NEW.conversation_id;
+END;
+
+
+-- ============================================================
+-- conversation_reads: how far each person has read in each thread (milestone 9, step 3).
+-- One row per person per thread, holding the newest message that person has seen. Anything newer, written by
+-- someone else, is "new" for them. Each person has their own row (Marcus's decision), so a parent reading a reply
+-- does not hide it from the student, or from a second parent.
+-- ============================================================
+CREATE TABLE conversation_reads (
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- The newest message this person has seen in this thread. It must belong to the same thread (trigger below).
+    last_read_message_id INTEGER NOT NULL REFERENCES messages(id),
+
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    ),
+
+    -- One marker per person per thread.
+    PRIMARY KEY (conversation_id, user_id)
+);
+
+-- Only someone who can write in the thread gets a marker: its student, its tutor, or an actively linked parent
+-- (the same people messages_who_can_send allows). The message must also belong to this thread.
+CREATE TRIGGER conversation_reads_check_insert
+BEFORE INSERT ON conversation_reads
+FOR EACH ROW WHEN NOT (
+    (SELECT conversation_id FROM messages WHERE id = NEW.last_read_message_id) IS NEW.conversation_id
+    AND EXISTS (
+        SELECT 1 FROM conversations AS c
+        WHERE c.id = NEW.conversation_id
+          AND (
+              NEW.user_id = c.student_id
+              OR NEW.user_id = c.tutor_id
+              OR EXISTS (
+                  SELECT 1 FROM parent_students AS p
+                  WHERE p.parent_id = NEW.user_id AND p.student_id = c.student_id AND p.status = 'active'
+              )
+          )
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'A read marker must be for someone in the conversation and a message in it.');
+END;
+
+-- A marker never moves to another thread or person, and only moves forward, to a newer message in the same thread.
+-- (Going back would make old messages show as new again.)
+CREATE TRIGGER conversation_reads_check_update
+BEFORE UPDATE OF conversation_id, user_id, last_read_message_id ON conversation_reads
+FOR EACH ROW WHEN NEW.conversation_id IS NOT OLD.conversation_id
+    OR NEW.user_id IS NOT OLD.user_id
+    OR NEW.last_read_message_id < OLD.last_read_message_id
+    OR (SELECT conversation_id FROM messages WHERE id = NEW.last_read_message_id) IS NOT NEW.conversation_id
+BEGIN
+    SELECT RAISE(ABORT, 'A read marker only moves forward, within its own conversation.');
+END;
+
+CREATE TRIGGER conversation_reads_no_delete
+BEFORE DELETE ON conversation_reads
+BEGIN
+    SELECT RAISE(ABORT, 'Read markers are never deleted.');
+END;
+
+CREATE TRIGGER conversation_reads_touch_updated_at
+AFTER UPDATE ON conversation_reads
+FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
+BEGIN
+    UPDATE conversation_reads SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE conversation_id = NEW.conversation_id AND user_id = NEW.user_id;
 END;

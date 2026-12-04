@@ -707,3 +707,10 @@ body {
 .message-form {
     max-width: 640px;
 }
+
+/* The "New" mark on an inbox thread with unread messages, in HSA crimson. */
+.new-label {
+    margin-left: 0.4rem;
+    color: #a51c30;
+    font-size: 0.9em;
+}

@@ -1,7 +1,7 @@
 {#
   messages_inbox.html: every conversation the logged-in student, parent, or tutor can see (milestone 9).
   Receives: threads (pairs with messages, newest first: student_id, tutor_id, student_first, student_last,
-            tutor_name, last_at, preview), can_start (pairs with a booking but no thread yet, same names),
+            tutor_name, last_at, preview, has_new), can_start (pairs with a booking but no thread yet, same names),
             and show_student (True for parents and tutors, who need to see which student a thread is about).
   Only pairs from message_pairs() in app.py ever reach this page.
 #}
@@ -25,6 +25,8 @@
                             {{ item.tutor_name }}{% if show_student %} <span class="muted">· for {{ item.student_first }}</span>{% endif %}
                         {% endif %}
                     </a>
+                    {# New: a message from someone else since this person last opened the thread. #}
+                    {% if item.has_new %}<strong class="new-label">New</strong>{% endif %}
                     <span class="muted">· {{ item.last_at | boston_time }}</span>
                     <p class="thread-preview">{{ item.preview }}</p>
                 </li>
