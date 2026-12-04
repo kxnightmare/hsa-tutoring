@@ -133,13 +133,14 @@ class TestDocsFollowTheWritingRules(unittest.TestCase):
 
 
 class TestCommitMessageHook(unittest.TestCase):
-    """The local commit-msg hook allows Budom's exact co-author line and blocks every other
-    attribution line. Hooks live only on the laptop (not in git), so this skips if the hook is missing.
+    """The local commit-msg hook allows the two teammates' exact co-author lines (Budom's and Marcus's)
+    and blocks every other attribution line. Hooks live only on the laptop (not in git), so this skips if the hook is missing.
     Banned words are built from halves so this file does not trip the pre-commit scan itself."""
 
     HOOK = PROJECT / ".git" / "hooks" / "commit-msg"
     TRAILER = "Co-authored" + "-by: "
     BUDOM = TRAILER + "Budom Ezeani <316354000+budomezeani@users.noreply.github.com>"
+    MARCUS = TRAILER + "Marcus Knight <164438892+kxnightmare@users.noreply.github.com>"
 
     def setUp(self):
         if not self.HOOK.exists():
@@ -172,6 +173,25 @@ class TestCommitMessageHook(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertFalse(self.allowed("Add login\n\n" + line + "\n"))
 
+    def test_marcus_exact_line_allowed(self):
+        # Used when Marcus works with Budom at Budom's laptop (two laptops, CONTRIBUTING.md).
+        self.assertTrue(self.allowed("Add login route\n\n" + self.MARCUS + "\n"))
+
+    def test_both_teammates_allowed_together(self):
+        self.assertTrue(self.allowed("Add login route\n\n" + self.BUDOM + "\n" + self.MARCUS + "\n"))
+
+    def test_marcus_lookalikes_blocked(self):
+        lookalikes = [
+            self.MARCUS.lower(),                                       # different capitals
+            self.TRAILER + "Marcus Knight <marcus@example.com>",       # different email
+            self.TRAILER + "Marcus K <164438892+kxnightmare@users.noreply.github.com>",  # different name
+            self.MARCUS + " extra",                                    # extra text after it
+            " " + self.MARCUS,                                         # leading space
+        ]
+        for line in lookalikes:
+            with self.subTest(line=line):
+                self.assertFalse(self.allowed("Add login\n\n" + line + "\n"))
+
     def test_tool_attribution_blocked(self):
         tool = "Cla" + "ude"
         lines = [
@@ -182,8 +202,9 @@ class TestCommitMessageHook(unittest.TestCase):
         for line in lines:
             with self.subTest(line=line):
                 self.assertFalse(self.allowed("Add login\n\n" + line + "\n"))
-                # Still blocked when hidden next to Budom's allowed line.
+                # Still blocked when hidden next to either allowed line.
                 self.assertFalse(self.allowed("Add login\n\n" + self.BUDOM + "\n" + line + "\n"))
+                self.assertFalse(self.allowed("Add login\n\n" + self.MARCUS + "\n" + line + "\n"))
 
 if __name__ == "__main__":
     unittest.main()
