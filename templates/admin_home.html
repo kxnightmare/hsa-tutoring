@@ -1,0 +1,53 @@
+{#
+  admin_home.html: the admin home (milestone 8, Budom's decisions).
+  Receives: students (id, first_name, last_name, email or None, status, status_label), keyword (the search text),
+            has_more (True when more students match than are shown), shown_limit, and max_search_length.
+  Only admins ever reach this page (@role_required("admin") in app.py).
+  Admins see student emails here, the same as in the CRM. The page is never cached (no_caching_when_logged_in).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Admin | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Admin</h1>
+
+    <h2>Students</h2>
+
+    {#
+      The search is a GET form, so the search text sits in the address (?q=...) and a search can be bookmarked
+      or reloaded. Jinja escapes the value, so typed HTML stays text. maxlength matches the server's own limit.
+    #}
+    <form class="filters" method="get" action="{{ url_for('admin_home') }}">
+        <label for="q">Search students</label>
+        <input id="q" name="q" type="search" value="{{ keyword }}" maxlength="{{ max_search_length }}"
+               placeholder="Name or email">
+        <button type="submit">Search</button>
+        {% if keyword %}
+            <a class="child-action" href="{{ url_for('admin_home') }}">Show all</a>
+        {% endif %}
+    </form>
+
+    {% if students %}
+        <ul class="session-list" id="students">
+            {% for student in students %}
+                <li>
+                    <strong>{{ student.first_name }} {{ student.last_name }}</strong>
+                    {# A child added by a parent has no login, so no email. #}
+                    <span class="muted">· {{ student.email or "No login (managed by a parent)" }}</span>
+                    {# Active is the normal case, so only the other two statuses are written out. #}
+                    {% if student.status != "active" %}<span class="muted">· {{ student.status_label }}</span>{% endif %}
+                    {# can_act_for lets an admin open any student's dashboard, deactivated ones included. #}
+                    <a class="child-action" href="{{ url_for('student_dashboard', student_id=student.id) }}">Dashboard</a>
+                </li>
+            {% endfor %}
+        </ul>
+        {% if has_more %}
+            <p class="muted">Showing the first {{ shown_limit }} students. Search to find others.</p>
+        {% endif %}
+    {% elif keyword %}
+        <p class="muted">No students match that search.</p>
+    {% else %}
+        <p class="muted">No student accounts yet.</p>
+    {% endif %}
+{% endblock %}

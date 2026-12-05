@@ -31,13 +31,17 @@
         <span class="nav-account">
             {% if g.user %}
                 <span class="nav-greeting">Hi, {{ g.user.first_name }}</span>
-                {# Students and parents get a Dashboard link (milestone 6). Tutors and admins get their own pages later. #}
+                {# Students and parents get a Dashboard link (milestone 6). Tutors and admins get their own pages below. #}
                 {% if g.user.role in ("student", "parent") %}
                     <a class="nav-link" href="{{ url_for('my_dashboard') }}">Dashboard</a>
                 {% endif %}
                 {# Tutors get a link to their own schedule (milestone 7). #}
                 {% if g.user.role == "tutor" %}
                     <a class="nav-link" href="{{ url_for('tutor_home') }}">My schedule</a>
+                {% endif %}
+                {# Admins get a link to the admin home (milestone 8). #}
+                {% if g.user.role == "admin" %}
+                    <a class="nav-link" href="{{ url_for('admin_home') }}">Admin</a>
                 {% endif %}
                 {# Students, parents, and tutors get Messages (milestone 9). Admins read message logs in the admin view. #}
                 {% if g.user.role in ("student", "parent", "tutor") %}

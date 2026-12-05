@@ -806,11 +806,14 @@ def landing_page(user):
     """Where someone goes right after logging in, when no safe "next" page was given."""
     # Students and parents land on the dashboard (Marcus's decision, milestone 6). /dashboard sends a student
     # to their own page and a parent to the child chooser. Tutors land on their own schedule (Budom's decision,
-    # milestone 7). Admins go home until the admin pages exist (milestone 8).
+    # milestone 7). Admins land on the admin home (Budom's decision, milestone 8).
     if user["role"] in ("student", "parent"):
         return url_for("my_dashboard")
     if user["role"] == "tutor":
         return url_for("tutor_home")
+    if user["role"] == "admin":
+        return url_for("admin_home")
+    # Any role added later goes home until a page is chosen for it on purpose.
     return url_for("index")
 
 
@@ -2692,8 +2695,11 @@ def my_dashboard():
     # Tutors have their own schedule page instead (milestone 7).
     if role == "tutor":
         return redirect(url_for("tutor_home"))
-    # Admins have no student dashboard of their own. They open a student's dashboard by its address
-    # (a student picker comes with the admin pages in milestone 8).
+    # Admins have no student dashboard of their own. The admin home lists every student, each with a link to
+    # that student's dashboard (milestone 8).
+    if role == "admin":
+        return redirect(url_for("admin_home"))
+    # Any role added later goes home until a page is chosen for it on purpose.
     return redirect(url_for("index"))
 
 
@@ -3658,3 +3664,81 @@ def conversation(student_id, tutor_id):
     # Back to the same conversation as a fresh GET, so a browser refresh never sends the message twice.
     # #latest jumps to the bottom, where the new message is.
     return redirect(url_for("conversation", student_id=student_id, tutor_id=tutor_id, _anchor="latest"))
+
+
+# ============================================================
+# Admin view (milestone 8, Budom's decisions)
+#   /admin    the admin home: every student account, with a search box
+# Every admin page uses @role_required("admin"), so students, parents, and tutors get the 403 page and
+# logged-out visitors are sent to log in.
+# An admin acts for a student through the pages that already exist (dashboard, booking, cancelling), because
+# can_act_for already lets an admin act for any student, including a deactivated one.
+# ============================================================
+
+# The student list shows at most this many students at once. The search box narrows it down.
+ADMIN_STUDENTS_SHOWN = 100
+
+# Labels for the account status codes stored in users.status (schema.sql allows exactly these three).
+ACCOUNT_STATUS_LABELS = {"active": "Active", "inactive": "Inactive", "deactivated": "Deactivated"}
+
+# The admin student search matches a first name, a last name, a full name ("Sam Lee"), or an email.
+# Every ? gets the same escaped pattern, so a typed % or _ is a plain character (see escape_like).
+# A student with no login has no email (NULL). NULL LIKE anything is never true, so only the names can match.
+ADMIN_STUDENT_SEARCH_SQL = r"""
+    (
+        users.first_name LIKE ? ESCAPE '\'
+        OR users.last_name LIKE ? ESCAPE '\'
+        OR users.first_name || ' ' || users.last_name LIKE ? ESCAPE '\'
+        OR users.email LIKE ? ESCAPE '\'
+    )
+"""
+
+# How many ? marks the search has, counted from the SQL itself so the two can never disagree.
+ADMIN_STUDENT_SEARCH_PLACEHOLDERS = ADMIN_STUDENT_SEARCH_SQL.count("?")
+
+
+@app.route("/admin")
+@role_required("admin")
+def admin_home():
+    # The search text from the URL (?q=...): spaces trimmed from both ends, then cut to MAX_SEARCH_LENGTH
+    # characters, then trimmed again, because the cut can leave spaces at the end ("Sam" followed by many spaces
+    # and more words would otherwise search for "Sam   " and find nothing). Empty means "every student".
+    keyword = request.args.get("q", "").strip()[:MAX_SEARCH_LENGTH].strip()
+
+    # Students only. The conditions are fixed SQL text; the visitor's words only ever go into the ? marks.
+    conditions = ["users.role = 'student'"]
+    params = []
+    if keyword:
+        conditions.append(ADMIN_STUDENT_SEARCH_SQL)
+        # "%sam%" means "contains sam anywhere". LIKE ignores upper and lower case for plain English letters.
+        params.extend(["%" + escape_like(keyword) + "%"] * ADMIN_STUDENT_SEARCH_PLACEHOLDERS)
+
+    # Named columns only: never the password hash. Sorted by last name, then first name. id last, so two
+    # students with the same name always come out in the same order.
+    # One extra row is asked for (LIMIT shown + 1): it only says whether more students exist than are shown.
+    rows = db.query(
+        f"""
+        SELECT users.id, users.first_name, users.last_name, users.email, users.status
+        FROM users
+        WHERE {" AND ".join(conditions)}
+        ORDER BY users.last_name, users.first_name, users.id
+        LIMIT {ADMIN_STUDENTS_SHOWN + 1}
+        """,
+        params,
+    )
+    has_more = len(rows) > ADMIN_STUDENTS_SHOWN
+
+    # dict(row, ...) copies each row and adds the friendly status label for the page.
+    students = [
+        dict(row, status_label=ACCOUNT_STATUS_LABELS.get(row["status"], row["status"]))
+        for row in rows[:ADMIN_STUDENTS_SHOWN]
+    ]
+
+    return render_template(
+        "admin_home.html",
+        students=students,
+        keyword=keyword,
+        has_more=has_more,
+        shown_limit=ADMIN_STUDENTS_SHOWN,
+        max_search_length=MAX_SEARCH_LENGTH,
+    )
