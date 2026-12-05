@@ -84,6 +84,22 @@
         <p class="muted">No past sessions.</p>
     {% endif %}
 
+    {# Step 5: this student's message threads. Opening one asks for a reason first (recorded). #}
+    <h2>Messages</h2>
+    {% if threads %}
+        <ul class="session-list" id="threads">
+            {% for thread in threads %}
+                <li>
+                    With {{ thread.tutor_first }} {{ thread.tutor_last }}
+                    <span class="muted">· {{ thread.message_count }} message{{ "s" if thread.message_count != 1 }} · last {{ thread.updated_at | boston_time }}</span>
+                    <a class="child-action" href="{{ url_for('admin_conversation', conversation_id=thread.id) }}">Read</a>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">No messages.</p>
+    {% endif %}
+
     {# Every admin change about this student, newest first, so the reason for any number above can be found. #}
     <h2>Admin history</h2>
     {% if history %}

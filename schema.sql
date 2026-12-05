@@ -1833,10 +1833,12 @@ CREATE TABLE admin_actions (
     -- What was done. Only these exact codes are allowed; app.py turns each into words for the page.
     -- Step 2: the six tutor actions. Step 3: the four purchase actions (packages and hours).
     -- Step 4: the five session actions (marking, correcting a mark, and a tutor no-show).
+    -- Step 5: view_conversation, recorded each time an admin unlocks a message thread to read it.
     action TEXT NOT NULL CHECK (action IN (
         'approve_tutor', 'reject_tutor', 'hide_tutor', 'show_tutor', 'deactivate_tutor', 'reactivate_tutor',
         'add_purchase', 'adjust_minutes', 'revoke_purchase', 'restore_purchase',
-        'mark_completed', 'mark_missed', 'change_to_completed', 'change_to_missed', 'tutor_no_show'
+        'mark_completed', 'mark_missed', 'change_to_completed', 'change_to_missed', 'tutor_no_show',
+        'view_conversation'
     )),
 
     -- The account the change was about. For a purchase action, the student who owns the purchase.
@@ -1848,6 +1850,9 @@ CREATE TABLE admin_actions (
     -- The session a session action was about (step 4). An adjust_minutes record names one too when it is the
     -- hours given back for a tutor no-show, so the refund can always be traced to its session. Trigger below.
     session_id INTEGER REFERENCES sessions(id),
+
+    -- The message thread a view_conversation action unlocked (step 5). Empty for every other action. Trigger below.
+    conversation_id INTEGER REFERENCES conversations(id),
 
     -- How many minutes an adjust_minutes action added (positive) or took away (negative). Never 0, since a
     -- change of nothing is not a change. Empty for every other action. Trigger below.
@@ -1926,6 +1931,18 @@ FOR EACH ROW WHEN NEW.action = 'tutor_no_show'
     AND EXISTS (SELECT 1 FROM admin_actions WHERE action = 'tutor_no_show' AND session_id = NEW.session_id)
 BEGIN
     SELECT RAISE(ABORT, 'A tutor no-show was already recorded for this session.');
+END;
+
+-- Reading a thread must name a thread of the student in user_id, and only a read names a thread. user_id is always
+-- the student, so a student's admin history shows every time staff read their messages.
+CREATE TRIGGER admin_actions_conversation_matches
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN
+    (NEW.action = 'view_conversation'
+     AND (SELECT student_id FROM conversations WHERE id = NEW.conversation_id) IS NOT NEW.user_id)
+    OR (NEW.action <> 'view_conversation' AND NEW.conversation_id IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'Reading a thread must name a thread of that student, and only a read names a thread.');
 END;
 
 -- Only an hours change carries an amount, and it always does.

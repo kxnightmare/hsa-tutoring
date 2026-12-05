@@ -4063,6 +4063,9 @@ def admin_action_words(row):
         return f"revoked {package} for"
     if code == "restore_purchase":
         return f"restored {package} for"
+    # Reading a thread (step 5) names the tutor on the other side of it.
+    if code == "view_conversation":
+        return f"read the messages with {row['thread_tutor_first']} {row['thread_tutor_last']}, for"
     # Session actions (step 4) name the session by its Boston start time and the tutor's full name.
     if code in SESSION_ACTION_WORDS:
         when = boston_time(row["session_start"])
@@ -4084,7 +4087,8 @@ def admin_action_rows(where="1 = 1", params=(), limit=RECENT_ADMIN_ACTIONS_SHOWN
                targets.first_name AS target_first, targets.last_name AS target_last,
                packages.name AS package_name,
                acted_sessions.start_at AS session_start,
-               session_tutors.first_name AS session_tutor_first, session_tutors.last_name AS session_tutor_last
+               session_tutors.first_name AS session_tutor_first, session_tutors.last_name AS session_tutor_last,
+               thread_tutors.first_name AS thread_tutor_first, thread_tutors.last_name AS thread_tutor_last
         FROM admin_actions
         JOIN users AS admins ON admins.id = admin_actions.admin_id
         JOIN users AS targets ON targets.id = admin_actions.user_id
@@ -4092,6 +4096,8 @@ def admin_action_rows(where="1 = 1", params=(), limit=RECENT_ADMIN_ACTIONS_SHOWN
         LEFT JOIN packages ON packages.id = purchases.package_id
         LEFT JOIN sessions AS acted_sessions ON acted_sessions.id = admin_actions.session_id
         LEFT JOIN users AS session_tutors ON session_tutors.id = acted_sessions.tutor_id
+        LEFT JOIN conversations AS read_threads ON read_threads.id = admin_actions.conversation_id
+        LEFT JOIN users AS thread_tutors ON thread_tutors.id = read_threads.tutor_id
         WHERE {where}
         ORDER BY admin_actions.id DESC
         LIMIT {int(limit)}
@@ -4275,6 +4281,8 @@ def admin_student_page(student_id):
         purchases=purchases,
         # Step 4: ended sessions that were not cancelled, newest first, with their fix buttons.
         past_sessions=admin_past_sessions(student_id),
+        # Step 5: this student's message threads (read-only, unlocked with a reason).
+        threads=admin_student_threads(student_id),
         past_labels=PAST_LABELS,
         session_outcomes=SESSION_OUTCOMES,
         # Every admin change about this student, newest first.
@@ -4750,3 +4758,128 @@ def admin_session_action(session_id, outcome):
           f"{SESSION_OUTCOMES[outcome]['done']}")
     # Back to the student's admin page, where the session and the hours can be checked.
     return redirect(url_for("admin_student_page", student_id=booked["student_id"]))
+
+
+# ============================================================
+# Admin: message logs (milestone 8, step 5, Budom's decisions)
+#   /admin/conversations/<conversation_id>    GET: the reason form, or the whole thread while unlocked
+#                                             POST: record the reason, which unlocks the thread for a while
+# Many students are minors, so reading their messages is on record every time (decision 2): an admin types a
+# reason, which is saved as a view_conversation record, and that unlocks the thread for that admin for
+# ADMIN_READ_ACCESS_MINUTES (decision 3). Admins can only read: no send form, and reading never moves anyone's
+# read marker, so nobody's "New" count changes and nobody is notified (decision 4). The whole thread is shown,
+# oldest first, with no cap (decision 5).
+# ============================================================
+
+# Decision 3: how long one reason unlocks one thread for one admin.
+ADMIN_READ_ACCESS_MINUTES = 30
+
+# How each writer is named in the admin log: full name and role, so it is always clear who wrote what.
+ADMIN_SENDER_ROLE_WORDS = {"student": "student", "parent": "parent", "tutor": "tutor"}
+
+
+def admin_student_threads(student_id):
+    """One student's threads, newest activity first, with the tutor's name and the number of messages."""
+    return db.query(
+        """
+        SELECT conversations.id, conversations.updated_at,
+               tutors.first_name AS tutor_first, tutors.last_name AS tutor_last,
+               (SELECT count(*) FROM messages WHERE messages.conversation_id = conversations.id) AS message_count
+        FROM conversations
+        JOIN users AS tutors ON tutors.id = conversations.tutor_id
+        WHERE conversations.student_id = ?
+        ORDER BY conversations.updated_at DESC, conversations.id DESC
+        """,
+        (student_id,),
+    )
+
+
+def admin_read_access_until(conversation_id):
+    """When the logged-in admin's access to this thread ends, as UTC text, or None if it is locked.
+
+    Access comes from this admin's own newest view_conversation record for this thread. Another admin's reason
+    never unlocks it, so every admin who reads has their own reason on record.
+    """
+    row = db.query(
+        "SELECT max(created_at) AS unlocked_at FROM admin_actions "
+        "WHERE action = 'view_conversation' AND conversation_id = ? AND admin_id = ?",
+        (conversation_id, g.user["id"]),
+        one=True,
+    )
+    if row["unlocked_at"] is None:
+        return None
+    unlocked_at = datetime.strptime(row["unlocked_at"], UTC_FORMAT).replace(tzinfo=timezone.utc)
+    until = unlocked_at + timedelta(minutes=ADMIN_READ_ACCESS_MINUTES)
+    # Still open only while "now" is before the end.
+    return until.strftime(UTC_FORMAT) if utc_now() < until else None
+
+
+@app.route("/admin/conversations/<int:conversation_id>", methods=["GET", "POST"])
+@role_required("admin")
+def admin_conversation(conversation_id):
+    if conversation_id > SQLITE_MAX_INTEGER:
+        abort(404)
+    thread = db.query(
+        """
+        SELECT conversations.id, conversations.student_id,
+               students.first_name AS student_first, students.last_name AS student_last,
+               tutors.first_name AS tutor_first, tutors.last_name AS tutor_last
+        FROM conversations
+        JOIN users AS students ON students.id = conversations.student_id
+        JOIN users AS tutors ON tutors.id = conversations.tutor_id
+        WHERE conversations.id = ?
+        """,
+        (conversation_id,),
+        one=True,
+    )
+    if thread is None:
+        abort(404)
+
+    def show_locked(error=None, typed="", status=200):
+        # The reason form. Nothing from the thread is shown, not even a preview, until a reason is on record.
+        return render_template(
+            "admin_conversation.html", thread=thread, unlocked=False, error=error, typed=typed,
+            max_length=MAX_ADMIN_REASON_LENGTH, access_minutes=ADMIN_READ_ACCESS_MINUTES,
+        ), status
+
+    if request.method == "POST":
+        typed = request.form.get("reason", "")
+        reason, error = clean_admin_reason(typed)
+        if error:
+            return show_locked(error, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+        now = utc_now().strftime(UTC_FORMAT)
+        db.execute(
+            "INSERT INTO admin_actions (admin_id, action, user_id, conversation_id, reason, created_at, updated_at) "
+            "VALUES (?, 'view_conversation', ?, ?, ?, ?, ?)",
+            (g.user["id"], thread["student_id"], conversation_id, reason, now, now),
+        )
+        # Back to the same address as a fresh GET, so a browser refresh never records the reason twice.
+        return redirect(url_for("admin_conversation", conversation_id=conversation_id))
+
+    access_until = admin_read_access_until(conversation_id)
+    if access_until is None:
+        return show_locked()
+
+    # Every message, oldest first (decision 5). Full names and roles, never emails or phone numbers.
+    # Only reads: nothing here touches conversation_reads, so nobody's "New" marker moves (decision 4).
+    rows = db.query(
+        """
+        SELECT messages.body, messages.created_at,
+               senders.first_name, senders.last_name, senders.role
+        FROM messages
+        JOIN users AS senders ON senders.id = messages.sender_id
+        WHERE messages.conversation_id = ?
+        ORDER BY messages.id
+        """,
+        (conversation_id,),
+    )
+    messages = [
+        {
+            "body": row["body"], "created_at": row["created_at"],
+            "sender": f"{row['first_name']} {row['last_name']} ({ADMIN_SENDER_ROLE_WORDS.get(row['role'], row['role'])})",
+        }
+        for row in rows
+    ]
+    return render_template(
+        "admin_conversation.html", thread=thread, unlocked=True, messages=messages, access_until=access_until,
+    )
