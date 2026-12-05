@@ -21,6 +21,7 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS admin_actions;
 DROP TABLE IF EXISTS conversation_reads;
 DROP TABLE IF EXISTS messages;
 DROP TABLE IF EXISTS conversations;
@@ -1815,4 +1816,152 @@ FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
 BEGIN
     UPDATE conversation_reads SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
     WHERE conversation_id = NEW.conversation_id AND user_id = NEW.user_id;
+END;
+
+
+-- ============================================================
+-- admin_actions: a permanent record of what admins changed (milestone 8, Budom's decisions).
+-- Every admin change is saved together with one row here, in the same transaction, so a change can never happen
+-- without its record. A row is never edited or deleted, so HSA can always answer "who did this, when, and why".
+-- ============================================================
+CREATE TABLE admin_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- The admin who made the change (must be an admin account, trigger below).
+    admin_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- What was done. Only these exact codes are allowed; app.py turns each into words for the page.
+    -- Step 2: the six tutor actions. Step 3: the four purchase actions (packages and hours).
+    -- Step 4: the five session actions (marking, correcting a mark, and a tutor no-show).
+    -- Step 5: view_conversation, recorded each time an admin unlocks a message thread to read it.
+    action TEXT NOT NULL CHECK (action IN (
+        'approve_tutor', 'reject_tutor', 'hide_tutor', 'show_tutor', 'deactivate_tutor', 'reactivate_tutor',
+        'add_purchase', 'adjust_minutes', 'revoke_purchase', 'restore_purchase',
+        'mark_completed', 'mark_missed', 'change_to_completed', 'change_to_missed', 'tutor_no_show',
+        'view_conversation'
+    )),
+
+    -- The account the change was about. For a purchase action, the student who owns the purchase.
+    user_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- The purchase a purchase action was about (step 3). Empty for tutor actions. Trigger below.
+    purchase_id INTEGER REFERENCES purchases(id),
+
+    -- The session a session action was about (step 4). An adjust_minutes record names one too when it is the
+    -- hours given back for a tutor no-show, so the refund can always be traced to its session. Trigger below.
+    session_id INTEGER REFERENCES sessions(id),
+
+    -- The message thread a view_conversation action unlocked (step 5). Empty for every other action. Trigger below.
+    conversation_id INTEGER REFERENCES conversations(id),
+
+    -- How many minutes an adjust_minutes action added (positive) or took away (negative). Never 0, since a
+    -- change of nothing is not a change. Empty for every other action. Trigger below.
+    minutes_change INTEGER CHECK (minutes_change IS NULL OR (typeof(minutes_change) = 'integer' AND minutes_change <> 0)),
+
+    -- Why (Budom's decision: required for every action). One line of text:
+    --   no spaces at the start or end     app.py trims them first, so this is only a safety net
+    --   length between 1 and 500          not empty, and short enough to read in a list
+    --   no hidden null byte, no tabs or line breaks
+    reason TEXT NOT NULL CHECK (
+        reason = trim(reason) AND length(reason) BETWEEN 1 AND 500 AND instr(reason, char(0)) = 0
+        AND NOT (reason GLOB '*[' || char(9, 10, 13) || ']*')
+    ),
+
+    -- created_at is when the change was made. updated_at exists because every table has one, and always equals
+    -- created_at, since a record never changes.
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+-- Only an admin account can appear as the one who made a change.
+CREATE TRIGGER admin_actions_by_admins_only
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN (SELECT role FROM users WHERE id = NEW.admin_id) IS NOT 'admin'
+BEGIN
+    SELECT RAISE(ABORT, 'Only an admin account can make an admin action.');
+END;
+
+-- A tutor action must be about a tutor account, so the record can never point at the wrong kind of person.
+CREATE TRIGGER admin_actions_tutor_actions_need_a_tutor
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN NEW.action LIKE '%\_tutor' ESCAPE '\'
+    AND (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'tutor'
+BEGIN
+    SELECT RAISE(ABORT, 'A tutor action must be about a tutor account.');
+END;
+
+-- A purchase action must name a purchase, and that purchase must belong to the student in user_id, so the record
+-- can never point at someone else's package. A tutor action names no purchase.
+CREATE TRIGGER admin_actions_purchase_matches
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN
+    (NEW.action IN ('add_purchase', 'adjust_minutes', 'revoke_purchase', 'restore_purchase')
+     AND (SELECT student_id FROM purchases WHERE id = NEW.purchase_id) IS NOT NEW.user_id)
+    OR (NEW.action NOT IN ('add_purchase', 'adjust_minutes', 'revoke_purchase', 'restore_purchase')
+        AND NEW.purchase_id IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'A purchase action must name a purchase of that student, and only purchase actions can.');
+END;
+
+-- A session action must name a session of the student in user_id. An hours change may name one (a no-show refund),
+-- and then the session must have been paid with that same purchase. No other action names a session.
+CREATE TRIGGER admin_actions_session_matches
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN
+    (NEW.action IN ('mark_completed', 'mark_missed', 'change_to_completed', 'change_to_missed', 'tutor_no_show')
+     AND (SELECT student_id FROM sessions WHERE id = NEW.session_id) IS NOT NEW.user_id)
+    OR (NEW.action = 'adjust_minutes' AND NEW.session_id IS NOT NULL
+        AND (SELECT purchase_id FROM sessions WHERE id = NEW.session_id) IS NOT NEW.purchase_id)
+    OR (NEW.action NOT IN ('mark_completed', 'mark_missed', 'change_to_completed', 'change_to_missed',
+                           'tutor_no_show', 'adjust_minutes')
+        AND NEW.session_id IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'A session action must name a session of that student, and only session actions can.');
+END;
+
+-- A tutor no-show gives the session's hours back, so it can be recorded only once per session. A second one
+-- would give the same hours back twice.
+CREATE TRIGGER admin_actions_one_no_show_per_session
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN NEW.action = 'tutor_no_show'
+    AND EXISTS (SELECT 1 FROM admin_actions WHERE action = 'tutor_no_show' AND session_id = NEW.session_id)
+BEGIN
+    SELECT RAISE(ABORT, 'A tutor no-show was already recorded for this session.');
+END;
+
+-- Reading a thread must name a thread of the student in user_id, and only a read names a thread. user_id is always
+-- the student, so a student's admin history shows every time staff read their messages.
+CREATE TRIGGER admin_actions_conversation_matches
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN
+    (NEW.action = 'view_conversation'
+     AND (SELECT student_id FROM conversations WHERE id = NEW.conversation_id) IS NOT NEW.user_id)
+    OR (NEW.action <> 'view_conversation' AND NEW.conversation_id IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'Reading a thread must name a thread of that student, and only a read names a thread.');
+END;
+
+-- Only an hours change carries an amount, and it always does.
+CREATE TRIGGER admin_actions_minutes_change_only_for_adjustments
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN (NEW.action = 'adjust_minutes') <> (NEW.minutes_change IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'Only an hours change records an amount, and it must.');
+END;
+
+-- A record is final: no edits of any column.
+CREATE TRIGGER admin_actions_never_edited
+BEFORE UPDATE ON admin_actions
+BEGIN
+    SELECT RAISE(ABORT, 'Admin actions cannot be edited.');
+END;
+
+CREATE TRIGGER admin_actions_no_delete
+BEFORE DELETE ON admin_actions
+BEGIN
+    SELECT RAISE(ABORT, 'Admin actions are never deleted.');
 END;

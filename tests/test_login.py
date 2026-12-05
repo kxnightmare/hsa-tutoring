@@ -208,9 +208,9 @@ class TestSuccessfulLogin(LoginTestCase):
     def test_parent_lands_on_the_dashboard(self):
         self.assertEqual(self.login("paula@example.edu").headers["Location"], "/dashboard")
 
-    def test_admin_lands_on_home_and_tutor_on_their_schedule(self):
-        # Budom's decision (milestone 7): tutors land on /tutor. Admins still go home until milestone 8.
-        self.assertEqual(self.login("admin@example.edu").headers["Location"], "/")
+    def test_admin_lands_on_admin_home_and_tutor_on_their_schedule(self):
+        # Budom's decisions: tutors land on /tutor (milestone 7) and admins on /admin (milestone 8).
+        self.assertEqual(self.login("admin@example.edu").headers["Location"], "/admin")
         other = app.test_client()
         self.assertEqual(self.login("tia@example.edu", client=other).headers["Location"], "/tutor")
 

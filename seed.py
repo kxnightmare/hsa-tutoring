@@ -393,7 +393,7 @@ def main():
                   "packages", "package_tutors", "purchases", "sessions", "reviews", "parent_students",
                   "student_profiles", "student_intake", "student_intake_subjects", "failed_logins",
                   "signup_attempts", "link_codes", "link_code_failures",
-                  "login_setup_codes", "conversations", "messages", "conversation_reads"]:
+                  "login_setup_codes", "conversations", "messages", "conversation_reads", "admin_actions"]:
         count = db.query(f"SELECT count(*) AS n FROM {table}", one=True)["n"]  # table names come from the list above, never from user input
         print(f"{table:24} {count}")
 
