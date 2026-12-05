@@ -1,0 +1,101 @@
+{#
+  admin_home.html: the admin home (milestone 8, Budom's decisions).
+  Receives: students (id, first_name, last_name, email or None, status, status_label), keyword (the search text),
+            has_more (True when more students match than are shown), shown_limit, and max_search_length.
+  Only admins ever reach this page (@role_required("admin") in app.py).
+  Admins see student emails here, the same as in the CRM. The page is never cached (no_caching_when_logged_in).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Admin | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Admin</h1>
+
+    {# Links to the other admin pages. The waiting count tells HSA at a glance whether applications need a look. #}
+    <p>
+        <a class="child-action" href="{{ url_for('admin_tutors') }}">Tutors</a>
+        {% if pending_tutors %}<span class="muted">· {{ pending_tutors }} waiting for approval</span>{% endif %}
+    </p>
+
+    <h2>Students</h2>
+
+    {#
+      The search is a GET form, so the search text sits in the address (?q=...) and a search can be bookmarked
+      or reloaded. Jinja escapes the value, so typed HTML stays text. maxlength matches the server's own limit.
+    #}
+    <form class="filters" method="get" action="{{ url_for('admin_home') }}">
+        <label for="q">Search students</label>
+        <input id="q" name="q" type="search" value="{{ keyword }}" maxlength="{{ max_search_length }}"
+               placeholder="Name or email">
+        <button type="submit">Search</button>
+        {% if keyword %}
+            <a class="child-action" href="{{ url_for('admin_home') }}">Show all</a>
+        {% endif %}
+    </form>
+
+    {% if students %}
+        <ul class="session-list" id="students">
+            {% for student in students %}
+                <li>
+                    <strong>{{ student.first_name }} {{ student.last_name }}</strong>
+                    {# A child added by a parent has no login, so no email. #}
+                    <span class="muted">· {{ student.email or "No login (managed by a parent)" }}</span>
+                    {# Active is the normal case, so only the other two statuses are written out. #}
+                    {% if student.status != "active" %}<span class="muted">· {{ student.status_label }}</span>{% endif %}
+                    {# Manage (step 3): parents, packages, and hours. #}
+                    <a class="child-action" href="{{ url_for('admin_student_page', student_id=student.id) }}">Manage</a>
+                    {# can_act_for lets an admin open any student's dashboard, deactivated ones included. #}
+                    <a class="child-action" href="{{ url_for('student_dashboard', student_id=student.id) }}">Dashboard</a>
+                </li>
+            {% endfor %}
+        </ul>
+        {% if has_more %}
+            <p class="muted">Showing the first {{ shown_limit }} students. Search to find others.</p>
+        {% endif %}
+    {% elif keyword %}
+        <p class="muted">No students match that search.</p>
+    {% else %}
+        <p class="muted">No student accounts yet.</p>
+    {% endif %}
+
+    {# Step 4, decision 4: ended sessions nobody has marked, oldest first, so none stays "Ended" forever. #}
+    <h2>Sessions to mark</h2>
+    {% if to_mark %}
+        <ul class="session-list" id="to-mark">
+            {% for item in to_mark %}
+                <li>
+                    {{ item.start_at | boston_time }} · {{ item.minutes | minutes_label }} ·
+                    <strong>{{ item.student_first }} {{ item.student_last }}</strong> with {{ item.tutor_first }} {{ item.tutor_last }}
+                    {# Inside the tutor's own 7 days, the tutor may still mark it, so it is labelled. #}
+                    {% if item.tutor_can_mark %}<span class="muted">· tutor can still mark it</span>{% endif %}
+                    {% for outcome in item.outcomes %}
+                        <a class="child-action" href="{{ url_for('admin_session_action', session_id=item.id, outcome=outcome) }}">{{ session_outcomes[outcome].label }}</a>
+                    {% endfor %}
+                </li>
+            {% endfor %}
+        </ul>
+        {% if to_mark | length >= to_mark_limit %}
+            <p class="muted">Showing the oldest {{ to_mark_limit }}.</p>
+        {% endif %}
+    {% else %}
+        <p class="muted">Every ended session is marked.</p>
+    {% endif %}
+
+    {# Budom's decision 5 (step 2): the newest admin changes, so the record is actually seen. Newest first. #}
+    <h2>Recent admin actions</h2>
+    {% if recent_actions %}
+        <ul class="session-list" id="recent-actions">
+            {% for item in recent_actions %}
+                <li>
+                    <span class="muted">{{ item.created_at | boston_time }} ·</span>
+                    {{ item.admin_first }} {{ item.admin_last }} {{ item.words }}
+                    <strong>{{ item.target_first }} {{ item.target_last }}</strong>
+                    <span class="muted">· {{ item.reason }}</span>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">No admin actions yet.</p>
+    {% endif %}
+{% endblock %}

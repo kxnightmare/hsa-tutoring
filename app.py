@@ -10,8 +10,14 @@ import secrets
 # sqlite3 is imported here only to recognize its IntegrityError (a write the database refused).
 import sqlite3
 
+# re checks that a typed amount of hours has the expected shape (admin hours changes, milestone 8).
+import re
+
 # datetime and timezone read the UTC times stored in the database.
 from datetime import datetime, timedelta, timezone
+
+# Decimal does exact decimal math, so 1.5 hours is exactly 90 minutes (plain floats can be slightly off).
+from decimal import Decimal
 
 # wraps keeps a decorated page function's real name, so url_for("account") still finds it after wrapping.
 from functools import wraps
@@ -806,11 +812,14 @@ def landing_page(user):
     """Where someone goes right after logging in, when no safe "next" page was given."""
     # Students and parents land on the dashboard (Marcus's decision, milestone 6). /dashboard sends a student
     # to their own page and a parent to the child chooser. Tutors land on their own schedule (Budom's decision,
-    # milestone 7). Admins go home until the admin pages exist (milestone 8).
+    # milestone 7). Admins land on the admin home (Budom's decision, milestone 8).
     if user["role"] in ("student", "parent"):
         return url_for("my_dashboard")
     if user["role"] == "tutor":
         return url_for("tutor_home")
+    if user["role"] == "admin":
+        return url_for("admin_home")
+    # Any role added later goes home until a page is chosen for it on purpose.
     return url_for("index")
 
 
@@ -2692,8 +2701,11 @@ def my_dashboard():
     # Tutors have their own schedule page instead (milestone 7).
     if role == "tutor":
         return redirect(url_for("tutor_home"))
-    # Admins have no student dashboard of their own. They open a student's dashboard by its address
-    # (a student picker comes with the admin pages in milestone 8).
+    # Admins have no student dashboard of their own. The admin home lists every student, each with a link to
+    # that student's dashboard (milestone 8).
+    if role == "admin":
+        return redirect(url_for("admin_home"))
+    # Any role added later goes home until a page is chosen for it on purpose.
     return redirect(url_for("index"))
 
 
@@ -3658,3 +3670,1216 @@ def conversation(student_id, tutor_id):
     # Back to the same conversation as a fresh GET, so a browser refresh never sends the message twice.
     # #latest jumps to the bottom, where the new message is.
     return redirect(url_for("conversation", student_id=student_id, tutor_id=tutor_id, _anchor="latest"))
+
+
+# ============================================================
+# Admin view (milestone 8, Budom's decisions)
+#   /admin    the admin home: every student account, with a search box
+# Every admin page uses @role_required("admin"), so students, parents, and tutors get the 403 page and
+# logged-out visitors are sent to log in.
+# An admin acts for a student through the pages that already exist (dashboard, booking, cancelling), because
+# can_act_for already lets an admin act for any student, including a deactivated one.
+# ============================================================
+
+# The student list shows at most this many students at once. The search box narrows it down.
+ADMIN_STUDENTS_SHOWN = 100
+
+# Labels for the account status codes stored in users.status (schema.sql allows exactly these three).
+ACCOUNT_STATUS_LABELS = {"active": "Active", "inactive": "Inactive", "deactivated": "Deactivated"}
+
+# The admin student search matches a first name, a last name, a full name ("Sam Lee"), or an email.
+# Every ? gets the same escaped pattern, so a typed % or _ is a plain character (see escape_like).
+# A student with no login has no email (NULL). NULL LIKE anything is never true, so only the names can match.
+ADMIN_STUDENT_SEARCH_SQL = r"""
+    (
+        users.first_name LIKE ? ESCAPE '\'
+        OR users.last_name LIKE ? ESCAPE '\'
+        OR users.first_name || ' ' || users.last_name LIKE ? ESCAPE '\'
+        OR users.email LIKE ? ESCAPE '\'
+    )
+"""
+
+# How many ? marks the search has, counted from the SQL itself so the two can never disagree.
+ADMIN_STUDENT_SEARCH_PLACEHOLDERS = ADMIN_STUDENT_SEARCH_SQL.count("?")
+
+
+@app.route("/admin")
+@role_required("admin")
+def admin_home():
+    # The search text from the URL (?q=...): spaces trimmed from both ends, then cut to MAX_SEARCH_LENGTH
+    # characters, then trimmed again, because the cut can leave spaces at the end ("Sam" followed by many spaces
+    # and more words would otherwise search for "Sam   " and find nothing). Empty means "every student".
+    keyword = request.args.get("q", "").strip()[:MAX_SEARCH_LENGTH].strip()
+
+    # Students only. The conditions are fixed SQL text; the visitor's words only ever go into the ? marks.
+    conditions = ["users.role = 'student'"]
+    params = []
+    if keyword:
+        conditions.append(ADMIN_STUDENT_SEARCH_SQL)
+        # "%sam%" means "contains sam anywhere". LIKE ignores upper and lower case for plain English letters.
+        params.extend(["%" + escape_like(keyword) + "%"] * ADMIN_STUDENT_SEARCH_PLACEHOLDERS)
+
+    # Named columns only: never the password hash. Sorted by last name, then first name. id last, so two
+    # students with the same name always come out in the same order.
+    # One extra row is asked for (LIMIT shown + 1): it only says whether more students exist than are shown.
+    rows = db.query(
+        f"""
+        SELECT users.id, users.first_name, users.last_name, users.email, users.status
+        FROM users
+        WHERE {" AND ".join(conditions)}
+        ORDER BY users.last_name, users.first_name, users.id
+        LIMIT {ADMIN_STUDENTS_SHOWN + 1}
+        """,
+        params,
+    )
+    has_more = len(rows) > ADMIN_STUDENTS_SHOWN
+
+    # dict(row, ...) copies each row and adds the friendly status label for the page.
+    students = [
+        dict(row, status_label=ACCOUNT_STATUS_LABELS.get(row["status"], row["status"]))
+        for row in rows[:ADMIN_STUDENTS_SHOWN]
+    ]
+
+    return render_template(
+        "admin_home.html",
+        students=students,
+        keyword=keyword,
+        has_more=has_more,
+        shown_limit=ADMIN_STUDENTS_SHOWN,
+        max_search_length=MAX_SEARCH_LENGTH,
+        # Step 2: the newest admin changes, and how many tutors are waiting for approval.
+        recent_actions=recent_admin_actions(),
+        # Step 4: ended sessions nobody has marked yet, oldest first.
+        to_mark=sessions_to_mark(),
+        to_mark_limit=SESSIONS_TO_MARK_SHOWN,
+        session_outcomes=SESSION_OUTCOMES,
+        pending_tutors=db.query(
+            "SELECT count(*) AS n FROM tutor_profiles JOIN users ON users.id = tutor_profiles.user_id "
+            "WHERE tutor_profiles.approval_status = 'pending' AND users.status <> 'deactivated'",
+            one=True,
+        )["n"],
+    )
+
+
+# ============================================================
+# Admin: tutors (milestone 8, step 2, Budom's decisions)
+#   /admin/tutors                          every tutor, grouped by where they stand
+#   /admin/tutors/<tutor_id>/<action>      GET shows a confirm page with a reason box, POST makes the change
+# Actions: approve, reject, hide, show, deactivate, reactivate.
+# Every change is saved in one transaction with its admin_actions record (schema.sql), so a change never happens
+# without its record, and a record is never written for a change that did not happen.
+# ============================================================
+
+# Budom's decision 4: a reason is required for every action, at most this long. schema.sql has the same number.
+MAX_ADMIN_REASON_LENGTH = 500
+
+ADMIN_REASON_EMPTY_ERROR = "Write a short reason first."
+ADMIN_REASON_TOO_LONG_ERROR = f"A reason can be at most {MAX_ADMIN_REASON_LENGTH} characters."
+ADMIN_REASON_BAD_CHARACTER_ERROR = "Write the reason as one line of plain text."
+ADMIN_ACTION_NOT_ALLOWED_ERROR = "This can't be done to this tutor right now. Go back to the tutor list to see where they stand."
+ADMIN_DEACTIVATE_BLOCKED_ERROR = (
+    "This tutor has sessions that have not ended yet. Cancel them first, or wait until they end."
+)
+
+# Each action: the button and heading label, the admin_actions code it is saved as, the message shown after it
+# worked, and one sentence on the confirm page explaining what it does.
+TUTOR_ACTIONS = {
+    "approve": {
+        "label": "Approve", "code": "approve_tutor", "done": "Approved. The tutor now shows in search.",
+        # Budom's decision 2: approving also shows the tutor in search.
+        "explain": "The tutor becomes approved and shows in search right away. Hide stays available.",
+    },
+    "reject": {
+        "label": "Reject", "code": "reject_tutor", "done": "Rejected.",
+        "explain": "The application is turned down. It can still be approved later.",
+    },
+    "hide": {
+        "label": "Hide", "code": "hide_tutor", "done": "Hidden from search.",
+        "explain": "The tutor stops showing in search and cannot be booked. Sessions already booked stay booked.",
+    },
+    "show": {
+        "label": "Show", "code": "show_tutor", "done": "Shown in search again.",
+        "explain": "The tutor shows in search again and can be booked.",
+    },
+    "deactivate": {
+        "label": "Deactivate", "code": "deactivate_tutor", "done": "Deactivated. The tutor can no longer log in.",
+        "explain": "The tutor is logged out on their next click, cannot log in, and does not show in search.",
+    },
+    "reactivate": {
+        "label": "Reactivate", "code": "reactivate_tutor", "done": "Reactivated. The tutor can log in again.",
+        "explain": "The tutor can log in again. Their approval and search setting are unchanged.",
+    },
+}
+
+# The groups on /admin/tutors, in the order they are shown, with their headings.
+TUTOR_GROUPS = [
+    ("pending", "Waiting for approval"),
+    ("public", "Shown in search"),
+    ("hidden", "Hidden from search"),
+    ("rejected", "Rejected"),
+    ("no_profile", "No tutor profile yet"),
+    ("deactivated", "Deactivated"),
+]
+
+# Every tutor account, with the profile columns the admin pages need (LEFT JOIN: a tutor may have no profile yet,
+# and then the profile columns come back empty). upcoming_count counts sessions that have not ended yet, which
+# block deactivating (Budom's decision 1). The ? is the current time. {where} is one fixed condition from Python.
+ADMIN_TUTOR_SQL = """
+    SELECT users.id, users.first_name, users.last_name, users.email, users.status,
+           tutor_profiles.user_id IS NOT NULL AS has_profile, tutor_profiles.display_name,
+           tutor_profiles.approval_status, tutor_profiles.searchable,
+           (SELECT count(*) FROM sessions
+            WHERE sessions.tutor_id = users.id AND sessions.status = 'upcoming' AND sessions.end_at > ?) AS upcoming_count
+    FROM users
+    LEFT JOIN tutor_profiles ON tutor_profiles.user_id = users.id
+    WHERE {where}
+"""
+
+
+def tutor_group(tutor):
+    """Which group of /admin/tutors this tutor belongs to (one of the codes in TUTOR_GROUPS)."""
+    # A deactivated account goes in its own group whatever its profile says, since it cannot be used at all.
+    if tutor["status"] == "deactivated":
+        return "deactivated"
+    if not tutor["has_profile"]:
+        return "no_profile"
+    if tutor["approval_status"] != "approved":
+        # 'pending' or 'rejected', which are also group codes.
+        return tutor["approval_status"]
+    return "public" if tutor["searchable"] else "hidden"
+
+
+def tutor_action_allowed(tutor, action):
+    """True when this action makes sense for this tutor right now (Budom's decisions 1 to 3).
+
+    The same rules are repeated inside each UPDATE in admin_tutor_action, so a page left open too long, a double
+    click, or a second admin at the same moment can never make a change these rules forbid.
+
+    On a deactivated tutor, actions that take something away (reject, hide) still work, so an admin can tidy up
+    the account. Actions that give something (approve, show) wait until the tutor is reactivated.
+    """
+    deactivated = tutor["status"] == "deactivated"
+    approved = tutor["has_profile"] and tutor["approval_status"] == "approved"
+    if action == "approve":
+        # Pending or rejected (decision 3: a rejection can be undone). A deactivated tutor is reactivated first.
+        return bool(tutor["has_profile"]) and tutor["approval_status"] in ("pending", "rejected") and not deactivated
+    if action == "reject":
+        # Only a waiting application. An approved tutor is hidden or deactivated instead (decision 3).
+        return bool(tutor["has_profile"]) and tutor["approval_status"] == "pending"
+    if action == "hide":
+        return bool(approved) and bool(tutor["searchable"])
+    if action == "show":
+        return bool(approved) and not tutor["searchable"] and not deactivated
+    if action == "deactivate":
+        # Decision 1: refused while any session has not ended yet.
+        return not deactivated and tutor["upcoming_count"] == 0
+    if action == "reactivate":
+        return deactivated
+    return False
+
+
+def tutor_actions_for(tutor):
+    """The actions offered as buttons for this tutor on /admin/tutors, in a fixed order.
+
+    Deactivate is offered even while sessions block it, so the confirm page can explain why it cannot be done yet.
+    """
+    offered = [action for action in TUTOR_ACTIONS if action != "deactivate" and tutor_action_allowed(tutor, action)]
+    if tutor["status"] != "deactivated":
+        offered.append("deactivate")
+    return offered
+
+
+def admin_tutor(tutor_id):
+    """One tutor account with the admin columns, or None if no tutor has this id."""
+    return db.query(
+        ADMIN_TUTOR_SQL.format(where="users.id = ? AND users.role = 'tutor'"),
+        (utc_now().strftime(UTC_FORMAT), tutor_id),
+        one=True,
+    )
+
+
+def clean_admin_reason(text):
+    """Check a typed reason. Returns (reason, None) when it is fine, or (None, error message) when it is not."""
+    # strip() removes spaces and line breaks at either end, which the database also requires.
+    reason = text.strip()
+    if not reason:
+        return None, ADMIN_REASON_EMPTY_ERROR
+    if len(reason) > MAX_ADMIN_REASON_LENGTH:
+        return None, ADMIN_REASON_TOO_LONG_ERROR
+    # Tabs, line breaks, null bytes and other control characters (codes below 32) never belong in a one-line
+    # reason. The database refuses most of them too.
+    if any(ord(character) < 32 for character in reason):
+        return None, ADMIN_REASON_BAD_CHARACTER_ERROR
+    return reason, None
+
+
+@app.route("/admin/tutors")
+@role_required("admin")
+def admin_tutors():
+    rows = db.query(
+        ADMIN_TUTOR_SQL.format(where="users.role = 'tutor'")
+        + " ORDER BY users.last_name, users.first_name, users.id",
+        (utc_now().strftime(UTC_FORMAT),),
+    )
+    # One list per group, each tutor carrying the group, the buttons to show, and the status label.
+    groups = {code: [] for code, _ in TUTOR_GROUPS}
+    for row in rows:
+        tutor = dict(row, status_label=ACCOUNT_STATUS_LABELS.get(row["status"], row["status"]))
+        tutor["actions"] = tutor_actions_for(row)
+        groups[tutor_group(row)].append(tutor)
+    return render_template("admin_tutors.html", groups=groups, group_order=TUTOR_GROUPS, actions=TUTOR_ACTIONS)
+
+
+@app.route("/admin/tutors/<int:tutor_id>/<action>", methods=["GET", "POST"])
+@role_required("admin")
+def admin_tutor_action(tutor_id, action):
+    # An unknown action, a number too big to be an id, and an account that is not a tutor all get the same 404.
+    if action not in TUTOR_ACTIONS or tutor_id > SQLITE_MAX_INTEGER:
+        abort(404)
+    tutor = admin_tutor(tutor_id)
+    if tutor is None:
+        abort(404)
+
+    # The sessions that block deactivating, so the confirm page can list them with a link to each one.
+    def blocking_sessions():
+        return db.query(
+            """
+            SELECT sessions.id, sessions.student_id, sessions.start_at, sessions.minutes,
+                   students.first_name AS student_first, students.last_name AS student_last
+            FROM sessions
+            JOIN users AS students ON students.id = sessions.student_id
+            WHERE sessions.tutor_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
+            ORDER BY sessions.start_at, sessions.id
+            """,
+            (tutor_id, utc_now().strftime(UTC_FORMAT)),
+        )
+
+    def show(error=None, typed="", status=200):
+        allowed = tutor_action_allowed(tutor, action)
+        blocked = action == "deactivate" and tutor["status"] != "deactivated" and tutor["upcoming_count"] > 0
+        if not allowed and error is None:
+            error = ADMIN_DEACTIVATE_BLOCKED_ERROR if blocked else ADMIN_ACTION_NOT_ALLOWED_ERROR
+        return render_template(
+            "admin_tutor_action.html", tutor=tutor, action=action, details=TUTOR_ACTIONS[action],
+            allowed=allowed, error=error, typed=typed, max_length=MAX_ADMIN_REASON_LENGTH,
+            sessions=blocking_sessions() if blocked else [],
+        ), status
+
+    if request.method == "GET":
+        return show()
+
+    if not tutor_action_allowed(tutor, action):
+        # Checked again on submit: the tutor may have changed since the page loaded.
+        return show(status=400)
+
+    typed = request.form.get("reason", "")
+    reason, error = clean_admin_reason(typed)
+    if error:
+        # The typed text goes back in the box (cut to the limit), so it does not have to be written again.
+        return show(error, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+
+    now = utc_now().strftime(UTC_FORMAT)
+    # Each UPDATE repeats the rules of tutor_action_allowed, so only a change that is still allowed happens.
+    # The ? values come in the order of each statement's ? marks.
+    not_deactivated = "(SELECT status FROM users WHERE id = tutor_profiles.user_id) <> 'deactivated'"
+    updates = {
+        "approve": (
+            "UPDATE tutor_profiles SET approval_status = 'approved', approved_at = ?, searchable = 1 "
+            f"WHERE user_id = ? AND approval_status IN ('pending', 'rejected') AND {not_deactivated}",
+            (now, tutor_id),
+        ),
+        "reject": (
+            "UPDATE tutor_profiles SET approval_status = 'rejected' WHERE user_id = ? AND approval_status = 'pending'",
+            (tutor_id,),
+        ),
+        "hide": (
+            "UPDATE tutor_profiles SET searchable = 0 WHERE user_id = ? AND approval_status = 'approved' AND searchable = 1",
+            (tutor_id,),
+        ),
+        "show": (
+            "UPDATE tutor_profiles SET searchable = 1 "
+            f"WHERE user_id = ? AND approval_status = 'approved' AND searchable = 0 AND {not_deactivated}",
+            (tutor_id,),
+        ),
+        "deactivate": (
+            "UPDATE users SET status = 'deactivated' "
+            "WHERE id = ? AND role = 'tutor' AND status <> 'deactivated' AND NOT EXISTS ("
+            "SELECT 1 FROM sessions WHERE tutor_id = users.id AND status = 'upcoming' AND end_at > ?)",
+            (tutor_id, now),
+        ),
+        "reactivate": (
+            "UPDATE users SET status = 'active' WHERE id = ? AND role = 'tutor' AND status = 'deactivated'",
+            (tutor_id,),
+        ),
+    }
+    sql, params = updates[action]
+    with db.transaction() as con:
+        changed = con.execute(sql, params).rowcount
+        # The record is written only when the change really happened. Same transaction: both or neither.
+        if changed == 1:
+            con.execute(
+                "INSERT INTO admin_actions (admin_id, action, user_id, reason, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (g.user["id"], TUTOR_ACTIONS[action]["code"], tutor_id, reason, now, now),
+            )
+    if changed != 1:
+        # Someone else changed this tutor first (or a session was booked meanwhile). Reload and explain.
+        tutor = admin_tutor(tutor_id)
+        return show(status=400)
+
+    flash(f"{tutor['first_name']} {tutor['last_name']}: {TUTOR_ACTIONS[action]['done']}")
+    return redirect(url_for("admin_tutors"))
+
+
+# ============================================================
+# Recent admin actions (milestone 8, Budom's decision 5): the newest records, shown on /admin.
+# ============================================================
+
+# How many records the admin home shows.
+RECENT_ADMIN_ACTIONS_SHOWN = 20
+
+# Each tutor action in words, for the lists. Purchase actions (step 3) are described by admin_action_words,
+# because their words include the package name and the amount.
+ADMIN_ACTION_WORDS = {
+    "approve_tutor": "approved tutor", "reject_tutor": "rejected tutor", "hide_tutor": "hid tutor",
+    "show_tutor": "showed tutor", "deactivate_tutor": "deactivated tutor", "reactivate_tutor": "reactivated tutor",
+}
+
+
+def admin_action_words(row):
+    """The words between the admin's name and the account's name, like "added 1 hour to Math (10 hours) for"."""
+    code = row["action"]
+    if code in ADMIN_ACTION_WORDS:
+        return ADMIN_ACTION_WORDS[code]
+    package = row["package_name"]
+    if code == "add_purchase":
+        return f"added the package {package} for"
+    if code == "adjust_minutes":
+        change = row["minutes_change"]
+        if change > 0:
+            return f"added {minutes_label(change)} to {package} for"
+        return f"removed {minutes_label(-change)} from {package} for"
+    if code == "revoke_purchase":
+        return f"revoked {package} for"
+    if code == "restore_purchase":
+        return f"restored {package} for"
+    # Reading a thread (step 5) names the tutor on the other side of it.
+    if code == "view_conversation":
+        return f"read the messages with {row['thread_tutor_first']} {row['thread_tutor_last']}, for"
+    # Session actions (step 4) name the session by its Boston start time and the tutor's full name.
+    if code in SESSION_ACTION_WORDS:
+        when = boston_time(row["session_start"])
+        tutor = f"{row['session_tutor_first']} {row['session_tutor_last']}"
+        return SESSION_ACTION_WORDS[code].format(when=when, tutor=tutor)
+    # A code added to schema.sql later shows as itself until words are written for it.
+    return code
+
+
+def admin_action_rows(where="1 = 1", params=(), limit=RECENT_ADMIN_ACTIONS_SHOWN):
+    """admin_actions records, newest first, with both people's names, the package name, and the words.
+
+    where is one fixed condition from Python (never anything a visitor typed); its values go in params.
+    """
+    rows = db.query(
+        f"""
+        SELECT admin_actions.action, admin_actions.reason, admin_actions.created_at, admin_actions.minutes_change,
+               admins.first_name AS admin_first, admins.last_name AS admin_last,
+               targets.first_name AS target_first, targets.last_name AS target_last,
+               packages.name AS package_name,
+               acted_sessions.start_at AS session_start,
+               session_tutors.first_name AS session_tutor_first, session_tutors.last_name AS session_tutor_last,
+               thread_tutors.first_name AS thread_tutor_first, thread_tutors.last_name AS thread_tutor_last
+        FROM admin_actions
+        JOIN users AS admins ON admins.id = admin_actions.admin_id
+        JOIN users AS targets ON targets.id = admin_actions.user_id
+        LEFT JOIN purchases ON purchases.id = admin_actions.purchase_id
+        LEFT JOIN packages ON packages.id = purchases.package_id
+        LEFT JOIN sessions AS acted_sessions ON acted_sessions.id = admin_actions.session_id
+        LEFT JOIN users AS session_tutors ON session_tutors.id = acted_sessions.tutor_id
+        LEFT JOIN conversations AS read_threads ON read_threads.id = admin_actions.conversation_id
+        LEFT JOIN users AS thread_tutors ON thread_tutors.id = read_threads.tutor_id
+        WHERE {where}
+        ORDER BY admin_actions.id DESC
+        LIMIT {int(limit)}
+        """,
+        params,
+    )
+    return [dict(row, words=admin_action_words(row)) for row in rows]
+
+
+def recent_admin_actions():
+    """The newest RECENT_ADMIN_ACTIONS_SHOWN records from every admin, for the admin home."""
+    return admin_action_rows()
+
+
+# ============================================================
+# Admin: one student's packages and hours (milestone 8, step 3, Budom's decisions)
+#   /admin/students/<id>                                     the student, parents, purchases, and admin history
+#   /admin/students/<id>/purchases/new                       give the student a package
+#   /admin/students/<id>/purchases/<purchase_id>/adjust      add or remove hours
+#   /admin/students/<id>/purchases/<purchase_id>/<action>    revoke or restore a purchase
+# Minutes are whole numbers everywhere (schema.sql). Admins type hours in half-hour steps, turned into minutes here.
+# Every change is saved in one transaction with its admin_actions record, like the tutor actions in step 2.
+# ============================================================
+
+# Budom's decision 2: at most this many hours added or removed in one change, to catch typos.
+MAX_ADJUST_HOURS = 20
+MAX_ADJUST_MINUTES = MAX_ADJUST_HOURS * 60
+
+# Budom's decision 1: hours in half-hour steps, so every amount is a whole number of 30-minute blocks.
+ADJUST_STEP_MINUTES = 30
+
+# The shape a typed amount must have: up to three digits, optionally a dot and up to two more digits ("2", "1.5",
+# "0.50", ".5"). [0-9] on purpose instead of \d, because \d also accepts digits from other alphabets.
+HOURS_PATTERN = re.compile(r"[0-9]{1,3}(\.[0-9]{1,2})?|\.[0-9]{1,2}")
+
+# Giving the same package to the same student twice within this many seconds is refused as a likely double click.
+ADD_PURCHASE_REPEAT_SECONDS = 60
+
+# A Shopify order number: optional, at most this long, no spaces (schema.sql has the same rules).
+MAX_ORDER_ID_LENGTH = 100
+
+HOURS_EMPTY_ERROR = "Enter how many hours."
+HOURS_FORMAT_ERROR = "Enter hours as a number, like 1 or 1.5."
+HOURS_STEP_ERROR = "Use half-hour steps, like 0.5, 1, or 2.5."
+HOURS_ZERO_ERROR = "Enter more than 0 hours."
+HOURS_TOO_MANY_ERROR = f"At most {MAX_ADJUST_HOURS} hours can be changed at once. Make bigger changes in steps."
+DIRECTION_ERROR = "Choose whether to add or remove hours."
+PURCHASE_NOT_ACTIVE_ERROR = "This package is revoked. Restore it first to change its hours."
+PURCHASE_CHANGED_ERROR = "This package changed since the page loaded. Check the numbers and try again."
+PACKAGE_CHOICE_ERROR = "Choose a package."
+ORDER_ID_ERROR = f"An order number has no spaces and at most {MAX_ORDER_ID_LENGTH} characters."
+ORDER_ID_TAKEN_ERROR = "That order number is already on another purchase."
+ADD_PURCHASE_REPEAT_ERROR = (
+    f"This package was just given to this student. To give a second one, wait {ADD_PURCHASE_REPEAT_SECONDS} "
+    "seconds and try again."
+)
+ADJUST_REPEAT_ERROR = (
+    f"This exact change was just made to this package. To make it again, wait {ADD_PURCHASE_REPEAT_SECONDS} "
+    "seconds and try again."
+)
+REVOKE_BLOCKED_ERROR = "This package has sessions that have not ended yet. Cancel them first, or wait until they end."
+PURCHASE_ACTION_NOT_ALLOWED_ERROR = "This can't be done to this package right now. Go back to the student to see where it stands."
+
+# Revoke and restore: the button label, the admin_actions code, the message after it worked, and what it does.
+PURCHASE_ACTIONS = {
+    "revoke": {
+        "label": "Revoke", "code": "revoke_purchase", "done": "Revoked. It can no longer be used to book.",
+        "explain": "The package stops counting: it cannot be used to book and leaves the family's dashboard. "
+                   "Nothing is deleted, and it can be restored.",
+    },
+    "restore": {
+        "label": "Restore", "code": "restore_purchase", "done": "Restored. It can be used to book again.",
+        "explain": "The package counts again: it can be used to book and shows on the family's dashboard.",
+    },
+}
+
+# One student's purchases with every number the admin pages need. minutes_left is calculated, never stored.
+# upcoming_count counts sessions on the purchase that have not ended yet, which block revoking (decision 4).
+# The first ? is the current time. {where} is one fixed condition from Python.
+ADMIN_PURCHASE_SQL = """
+    SELECT purchases.id, purchases.student_id, purchases.status, purchases.purchased_at, purchases.external_order_id,
+           purchases.minutes_purchased, purchases.minutes_adjusted, purchases.minutes_used,
+           purchases.minutes_purchased + purchases.minutes_adjusted - purchases.minutes_used AS minutes_left,
+           packages.name AS package_name,
+           (SELECT count(*) FROM sessions
+            WHERE sessions.purchase_id = purchases.id AND sessions.status = 'upcoming' AND sessions.end_at > ?)
+               AS upcoming_count
+    FROM purchases
+    JOIN packages ON packages.id = purchases.package_id
+    WHERE {where}
+"""
+
+
+def admin_student(student_id):
+    """One student account (any status) with the columns admin pages show, or None. Never the password hash."""
+    if student_id > SQLITE_MAX_INTEGER:
+        return None
+    return db.query(
+        "SELECT id, first_name, last_name, email, status FROM users WHERE id = ? AND role = 'student'",
+        (student_id,),
+        one=True,
+    )
+
+
+def admin_purchase(student_id, purchase_id):
+    """One purchase, only if it belongs to this student, or None. Checking both ids means changing either number
+    in the address can never reach another student's package."""
+    if purchase_id > SQLITE_MAX_INTEGER:
+        return None
+    return db.query(
+        ADMIN_PURCHASE_SQL.format(where="purchases.id = ? AND purchases.student_id = ?"),
+        (utc_now().strftime(UTC_FORMAT), purchase_id, student_id),
+        one=True,
+    )
+
+
+def parse_hours(text):
+    """Turn typed hours into whole minutes. Returns (minutes, None), or (None, error message).
+
+    Accepts "1", "1.5", "0.50", ".5". Refuses anything else, amounts that are not whole half-hours, 0, and more than
+    MAX_ADJUST_HOURS. Decimal keeps the math exact: Decimal("1.5") * 60 is exactly 90.
+    """
+    text = text.strip()
+    if not text:
+        return None, HOURS_EMPTY_ERROR
+    if not HOURS_PATTERN.fullmatch(text):
+        return None, HOURS_FORMAT_ERROR
+    minutes = Decimal(text) * 60
+    # Not a whole number of minutes (like 0.01 hours), or not a whole number of half-hours (like 0.25 hours).
+    if minutes != minutes.to_integral_value() or int(minutes) % ADJUST_STEP_MINUTES != 0:
+        return None, HOURS_STEP_ERROR
+    minutes = int(minutes)
+    if minutes == 0:
+        return None, HOURS_ZERO_ERROR
+    if minutes > MAX_ADJUST_MINUTES:
+        return None, HOURS_TOO_MANY_ERROR
+    return minutes, None
+
+
+def clean_order_id(text):
+    """Check an optional Shopify order number. Returns (order id or None, None), or (None, error message)."""
+    text = text.strip()
+    if not text:
+        return None, None
+    # No spaces, tabs, or line breaks inside, no other control characters, and not too long.
+    if len(text) > MAX_ORDER_ID_LENGTH or any(character.isspace() or ord(character) < 32 for character in text):
+        return None, ORDER_ID_ERROR
+    return text, None
+
+
+@app.route("/admin/students/<int:student_id>")
+@role_required("admin")
+def admin_student_page(student_id):
+    student = admin_student(student_id)
+    if student is None:
+        abort(404)
+
+    # Parents with an active link, so HSA knows who to contact about the packages.
+    parents = db.query(
+        """
+        SELECT users.first_name, users.last_name, users.email
+        FROM parent_students
+        JOIN users ON users.id = parent_students.parent_id
+        WHERE parent_students.student_id = ? AND parent_students.status = 'active'
+        ORDER BY users.last_name, users.first_name, users.id
+        """,
+        (student_id,),
+    )
+
+    # Every purchase, revoked ones included (an admin needs to see them to restore them). Oldest first, the same
+    # order booking picks from and the dashboard shows.
+    purchases = db.query(
+        ADMIN_PURCHASE_SQL.format(where="purchases.student_id = ?") + " ORDER BY purchases.purchased_at, purchases.id",
+        (utc_now().strftime(UTC_FORMAT), student_id),
+    )
+
+    return render_template(
+        "admin_student.html",
+        student=dict(student, status_label=ACCOUNT_STATUS_LABELS.get(student["status"], student["status"])),
+        parents=parents,
+        purchases=purchases,
+        # Step 4: ended sessions that were not cancelled, newest first, with their fix buttons.
+        past_sessions=admin_past_sessions(student_id),
+        # Step 5: this student's message threads (read-only, unlocked with a reason).
+        threads=admin_student_threads(student_id),
+        past_labels=PAST_LABELS,
+        session_outcomes=SESSION_OUTCOMES,
+        # Every admin change about this student, newest first.
+        history=admin_action_rows("admin_actions.user_id = ?", (student_id,), limit=100),
+    )
+
+
+@app.route("/admin/students/<int:student_id>/purchases/new", methods=["GET", "POST"])
+@role_required("admin")
+def admin_add_purchase(student_id):
+    student = admin_student(student_id)
+    if student is None:
+        abort(404)
+    # Only packages that are for sale can be given. minutes_included is shown so the admin knows what it holds.
+    packages = db.query("SELECT id, name, minutes_included FROM packages WHERE status = 'active' ORDER BY name, id")
+
+    def show(error=None, form=None, status=200):
+        # form: what was typed, put back after a mistake (package_id, order_id, reason).
+        return render_template(
+            "admin_purchase_new.html", student=student, packages=packages, error=error, form=form or {},
+            max_reason_length=MAX_ADMIN_REASON_LENGTH, max_order_length=MAX_ORDER_ID_LENGTH,
+        ), status
+
+    if request.method == "GET":
+        return show()
+
+    # type=int turns "3" into 3, and anything else into None.
+    package_id = request.form.get("package_id", type=int)
+    typed = {
+        "package_id": package_id,
+        "order_id": request.form.get("order_id", "")[:MAX_ORDER_ID_LENGTH],
+        "reason": request.form.get("reason", "")[:MAX_ADMIN_REASON_LENGTH],
+    }
+    if package_id not in {package["id"] for package in packages}:
+        return show(PACKAGE_CHOICE_ERROR, typed, 400)
+    order_id, error = clean_order_id(request.form.get("order_id", ""))
+    if error:
+        return show(error, typed, 400)
+    reason, error = clean_admin_reason(request.form.get("reason", ""))
+    if error:
+        return show(error, typed, 400)
+
+    now = utc_now()
+    now_text = now.strftime(UTC_FORMAT)
+    repeat_since = (now - timedelta(seconds=ADD_PURCHASE_REPEAT_SECONDS)).strftime(UTC_FORMAT)
+    try:
+        with db.transaction() as con:
+            # A double click (or two admins at once) would give the same package twice. The same package for the
+            # same student within the last minute is refused; a second one can be given after that.
+            repeat = con.execute(
+                """
+                SELECT 1 FROM admin_actions
+                JOIN purchases ON purchases.id = admin_actions.purchase_id
+                WHERE admin_actions.action = 'add_purchase' AND admin_actions.user_id = ?
+                  AND purchases.package_id = ? AND admin_actions.created_at > ?
+                """,
+                (student_id, package_id, repeat_since),
+            ).fetchone()
+            if repeat:
+                purchase_id = None
+            else:
+                # The minutes are copied from the package at this moment (schema.sql: later price or size changes
+                # never touch what was already given). INSERT ... SELECT adds nothing if the package was retired
+                # since the page loaded.
+                cursor = con.execute(
+                    """
+                    INSERT INTO purchases (student_id, package_id, minutes_purchased, external_order_id,
+                                           purchased_at, created_at, updated_at)
+                    SELECT ?, id, minutes_included, ?, ?, ?, ? FROM packages WHERE id = ? AND status = 'active'
+                    """,
+                    (student_id, order_id, now_text, now_text, now_text, package_id),
+                )
+                purchase_id = cursor.lastrowid if cursor.rowcount == 1 else None
+                if purchase_id is not None:
+                    con.execute(
+                        "INSERT INTO admin_actions (admin_id, action, user_id, purchase_id, reason, created_at, updated_at) "
+                        "VALUES (?, 'add_purchase', ?, ?, ?, ?, ?)",
+                        (g.user["id"], student_id, purchase_id, reason, now_text, now_text),
+                    )
+    except sqlite3.IntegrityError as error:
+        # The order number is UNIQUE in schema.sql. Any other refusal is unexpected and goes on as a normal error.
+        if "external_order_id" not in str(error):
+            raise
+        return show(ORDER_ID_TAKEN_ERROR, typed, 400)
+
+    if repeat:
+        return show(ADD_PURCHASE_REPEAT_ERROR, typed, 400)
+    if purchase_id is None:
+        # The package was retired between loading the page and sending it.
+        return show(PACKAGE_CHOICE_ERROR, typed, 400)
+
+    flash("Package added.")
+    return redirect(url_for("admin_student_page", student_id=student_id))
+
+
+@app.route("/admin/students/<int:student_id>/purchases/<int:purchase_id>/adjust", methods=["GET", "POST"])
+@role_required("admin")
+def admin_adjust_minutes(student_id, purchase_id):
+    student = admin_student(student_id)
+    purchase = admin_purchase(student_id, purchase_id) if student else None
+    if purchase is None:
+        abort(404)
+
+    def show(error=None, form=None, status=200):
+        # Hours can only change on an active purchase (restore a revoked one first).
+        allowed = purchase["status"] == "active"
+        if not allowed and error is None:
+            error = PURCHASE_NOT_ACTIVE_ERROR
+        return render_template(
+            "admin_adjust.html", student=student, purchase=purchase, allowed=allowed, error=error,
+            form=form or {"direction": "add"}, max_hours=MAX_ADJUST_HOURS, max_reason_length=MAX_ADMIN_REASON_LENGTH,
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if purchase["status"] != "active":
+        return show(status=400)
+
+    direction = request.form.get("direction", "")
+    typed = {
+        "direction": direction,
+        "hours": request.form.get("hours", "")[:20],
+        "reason": request.form.get("reason", "")[:MAX_ADMIN_REASON_LENGTH],
+    }
+    if direction not in ("add", "remove"):
+        return show(DIRECTION_ERROR, typed, 400)
+    minutes, error = parse_hours(request.form.get("hours", ""))
+    if error:
+        return show(error, typed, 400)
+    reason, error = clean_admin_reason(request.form.get("reason", ""))
+    if error:
+        return show(error, typed, 400)
+
+    # Positive adds, negative removes. Removing more than is left would make the balance negative.
+    change = minutes if direction == "add" else -minutes
+    if purchase["minutes_left"] + change < 0:
+        return show(
+            f"Only {minutes_label(purchase['minutes_left'])} left on this package, so at most that can be removed.",
+            typed, 400,
+        )
+
+    now_time = utc_now()
+    now = now_time.strftime(UTC_FORMAT)
+    repeat_since = (now_time - timedelta(seconds=ADD_PURCHASE_REPEAT_SECONDS)).strftime(UTC_FORMAT)
+    with db.transaction() as con:
+        # A double click would make the same change twice. The same amount on the same purchase within the last
+        # minute is refused as a likely double click (the same rule as giving a package).
+        repeat = con.execute(
+            "SELECT 1 FROM admin_actions WHERE action = 'adjust_minutes' AND purchase_id = ? AND minutes_change = ? "
+            "AND created_at > ?",
+            (purchase_id, change, repeat_since),
+        ).fetchone()
+        if repeat:
+            return show(ADJUST_REPEAT_ERROR, typed, 400)
+        # The rules are repeated inside the UPDATE (this student's purchase, still active, balance stays at 0 or
+        # more), so a booking made while the page was open can never push the balance below zero.
+        # The purchases CHECK in schema.sql is a third lock on the same rule.
+        changed = con.execute(
+            """
+            UPDATE purchases SET minutes_adjusted = minutes_adjusted + ?
+            WHERE id = ? AND student_id = ? AND status = 'active'
+              AND minutes_purchased + minutes_adjusted + ? - minutes_used >= 0
+            """,
+            (change, purchase_id, student_id, change),
+        ).rowcount
+        if changed == 1:
+            con.execute(
+                "INSERT INTO admin_actions (admin_id, action, user_id, purchase_id, minutes_change, reason, "
+                "created_at, updated_at) VALUES (?, 'adjust_minutes', ?, ?, ?, ?, ?, ?)",
+                (g.user["id"], student_id, purchase_id, change, reason, now, now),
+            )
+    if changed != 1:
+        purchase = admin_purchase(student_id, purchase_id)
+        return show(PURCHASE_CHANGED_ERROR, typed, 400)
+
+    flash(f"{'Added' if change > 0 else 'Removed'} {minutes_label(minutes)}.")
+    return redirect(url_for("admin_student_page", student_id=student_id))
+
+
+@app.route("/admin/students/<int:student_id>/purchases/<int:purchase_id>/<action>", methods=["GET", "POST"])
+@role_required("admin")
+def admin_purchase_action(student_id, purchase_id, action):
+    if action not in PURCHASE_ACTIONS:
+        abort(404)
+    student = admin_student(student_id)
+    purchase = admin_purchase(student_id, purchase_id) if student else None
+    if purchase is None:
+        abort(404)
+
+    def allowed_now():
+        # Revoke: active, with no session on it that has not ended (decision 4). Restore: revoked (decision 5).
+        if action == "revoke":
+            return purchase["status"] == "active" and purchase["upcoming_count"] == 0
+        return purchase["status"] == "revoked"
+
+    def blocking_sessions():
+        return db.query(
+            """
+            SELECT sessions.id, sessions.start_at, sessions.minutes,
+                   tutors.first_name AS tutor_first, tutors.last_name AS tutor_last
+            FROM sessions
+            JOIN users AS tutors ON tutors.id = sessions.tutor_id
+            WHERE sessions.purchase_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
+            ORDER BY sessions.start_at, sessions.id
+            """,
+            (purchase_id, utc_now().strftime(UTC_FORMAT)),
+        )
+
+    def show(error=None, typed="", status=200):
+        allowed = allowed_now()
+        blocked = action == "revoke" and purchase["status"] == "active" and purchase["upcoming_count"] > 0
+        if not allowed and error is None:
+            error = REVOKE_BLOCKED_ERROR if blocked else PURCHASE_ACTION_NOT_ALLOWED_ERROR
+        return render_template(
+            "admin_purchase_action.html", student=student, purchase=purchase, action=action,
+            details=PURCHASE_ACTIONS[action], allowed=allowed, error=error, typed=typed,
+            max_length=MAX_ADMIN_REASON_LENGTH, sessions=blocking_sessions() if blocked else [],
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if not allowed_now():
+        return show(status=400)
+
+    typed = request.form.get("reason", "")
+    reason, error = clean_admin_reason(typed)
+    if error:
+        return show(error, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+
+    now = utc_now().strftime(UTC_FORMAT)
+    if action == "revoke":
+        sql = (
+            "UPDATE purchases SET status = 'revoked' WHERE id = ? AND student_id = ? AND status = 'active' "
+            "AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.purchase_id = purchases.id "
+            "AND sessions.status = 'upcoming' AND sessions.end_at > ?)"
+        )
+        params = (purchase_id, student_id, now)
+    else:
+        sql = "UPDATE purchases SET status = 'active' WHERE id = ? AND student_id = ? AND status = 'revoked'"
+        params = (purchase_id, student_id)
+    with db.transaction() as con:
+        changed = con.execute(sql, params).rowcount
+        if changed == 1:
+            con.execute(
+                "INSERT INTO admin_actions (admin_id, action, user_id, purchase_id, reason, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (g.user["id"], PURCHASE_ACTIONS[action]["code"], student_id, purchase_id, reason, now, now),
+            )
+    if changed != 1:
+        purchase = admin_purchase(student_id, purchase_id)
+        return show(status=400)
+
+    flash(f"{purchase['package_name']}: {PURCHASE_ACTIONS[action]['done']}")
+    return redirect(url_for("admin_student_page", student_id=student_id))
+
+
+# ============================================================
+# Admin: session fixes (milestone 8, step 4, Budom's decisions)
+#   /admin/sessions/<session_id>/<outcome>    GET shows a confirm page with a reason box, POST makes the change
+# Outcomes:
+#   completed, missed   mark an ended, unmarked session (no 7-day limit, unlike tutors), or switch an existing mark
+#   no-show             the tutor did not come: mark it Missed AND give the session's minutes back to its package
+# A marked session never goes back to unmarked (decision 2), and a session that has not ended cannot be marked.
+# Correcting a mark never changes hours by itself; the confirm page says so (decision 3).
+# ============================================================
+
+class UndoAdminChange(Exception):
+    """Raised inside db.transaction() when one part of an admin change did not happen. db.transaction() then undoes
+    every write already made in the block, so a change is saved completely or not at all."""
+
+
+# Each outcome: the button label, the session status it sets, the done message, and what the confirm page says.
+SESSION_OUTCOMES = {
+    "completed": {
+        "label": "Completed", "status": "completed", "done": "Marked Completed.",
+        "explain": "The session counts as having happened. The hours stay used.",
+    },
+    "missed": {
+        "label": "Missed", "status": "missed", "done": "Marked Missed.",
+        "explain": "The session counts as missed by the family. The hours stay used.",
+    },
+    "no-show": {
+        "label": "Tutor no-show", "status": "missed", "done": "Recorded as a tutor no-show. The hours went back to the package.",
+        "explain": "The tutor did not come. The session is marked Missed and its hours go back to the package.",
+    },
+}
+
+# What each session record says in the admin lists. {when} is the Boston start time, {tutor} the tutor's name.
+SESSION_ACTION_WORDS = {
+    "mark_completed": "marked the {when} session with {tutor} as Completed, for",
+    "mark_missed": "marked the {when} session with {tutor} as Missed, for",
+    "change_to_completed": "changed the {when} session with {tutor} to Completed, for",
+    "change_to_missed": "changed the {when} session with {tutor} to Missed, for",
+    "tutor_no_show": "recorded a tutor no-show for the {when} session with {tutor}, for",
+}
+
+# The admin home lists at most this many unmarked sessions, oldest first.
+SESSIONS_TO_MARK_SHOWN = 50
+
+# The student page lists at most this many past sessions, newest first.
+ADMIN_PAST_SESSIONS_SHOWN = 50
+
+SESSION_NOT_ENDED_ERROR = "This session has not ended yet, so it cannot be marked."
+SESSION_ACTION_NOT_ALLOWED_ERROR = "This can't be done to this session right now. Go back to see where it stands."
+NO_SHOW_ALREADY_ERROR = "A tutor no-show was already recorded for this session, so its hours were already given back."
+NO_SHOW_REVOKED_ERROR = "This session's package is revoked. Restore it first, so the hours have somewhere to go."
+SESSION_CHANGED_ERROR = "This session changed since the page loaded. Check where it stands and try again."
+
+# Every column the admin session pages need. has_no_show is 1 when a tutor no-show was already recorded.
+# {where} is one fixed condition from Python.
+ADMIN_SESSION_SQL = """
+    SELECT sessions.id, sessions.student_id, sessions.tutor_id, sessions.purchase_id, sessions.start_at,
+           sessions.end_at, sessions.minutes, sessions.status,
+           students.first_name AS student_first, students.last_name AS student_last,
+           tutors.first_name AS tutor_first, tutors.last_name AS tutor_last,
+           packages.name AS package_name, purchases.status AS purchase_status,
+           EXISTS (SELECT 1 FROM admin_actions
+                   WHERE admin_actions.action = 'tutor_no_show' AND admin_actions.session_id = sessions.id) AS has_no_show
+    FROM sessions
+    JOIN users AS students ON students.id = sessions.student_id
+    JOIN users AS tutors ON tutors.id = sessions.tutor_id
+    JOIN purchases ON purchases.id = sessions.purchase_id
+    JOIN packages ON packages.id = purchases.package_id
+    WHERE {where}
+"""
+
+
+def admin_session(session_id):
+    """One session with the admin columns, or None."""
+    if session_id > SQLITE_MAX_INTEGER:
+        return None
+    return db.query(ADMIN_SESSION_SQL.format(where="sessions.id = ?"), (session_id,), one=True)
+
+
+def session_outcome_problem(session_row, outcome):
+    """Why this outcome cannot be applied right now, as a message, or None when it can."""
+    ended = session_row["end_at"] <= utc_now().strftime(UTC_FORMAT)
+    status = session_row["status"]
+    if status == "cancelled":
+        return SESSION_ACTION_NOT_ALLOWED_ERROR
+    if not ended:
+        return SESSION_NOT_ENDED_ERROR
+    if outcome == "no-show":
+        if session_row["has_no_show"]:
+            return NO_SHOW_ALREADY_ERROR
+        if session_row["purchase_status"] != "active":
+            return NO_SHOW_REVOKED_ERROR
+        return None
+    # Completed or Missed: from unmarked, or switching from the other mark. Setting the same mark again changes nothing.
+    if status == SESSION_OUTCOMES[outcome]["status"]:
+        return SESSION_ACTION_NOT_ALLOWED_ERROR
+    return None
+
+
+def session_outcomes_for(session_row):
+    """The outcome buttons offered for a session in the admin lists, in a fixed order."""
+    return [outcome for outcome in SESSION_OUTCOMES if session_outcome_problem(session_row, outcome) is None]
+
+
+def sessions_to_mark():
+    """Ended sessions nobody has marked yet, oldest first (decision 4), each with its buttons and whether the tutor
+    can still mark it themselves (it ended less than MARK_WINDOW_DAYS days ago)."""
+    now = utc_now().strftime(UTC_FORMAT)
+    rows = db.query(
+        ADMIN_SESSION_SQL.format(where="sessions.status = 'upcoming' AND sessions.end_at <= ?")
+        + f" ORDER BY sessions.end_at, sessions.id LIMIT {SESSIONS_TO_MARK_SHOWN}",
+        (now,),
+    )
+    window_start = mark_window_start()
+    return [dict(row, outcomes=session_outcomes_for(row), tutor_can_mark=row["end_at"] > window_start) for row in rows]
+
+
+def admin_past_sessions(student_id):
+    """One student's ended sessions that were not cancelled, newest first, each with its buttons."""
+    rows = db.query(
+        ADMIN_SESSION_SQL.format(where="sessions.student_id = ? AND sessions.status <> 'cancelled' AND sessions.end_at <= ?")
+        + f" ORDER BY sessions.start_at DESC, sessions.id DESC LIMIT {ADMIN_PAST_SESSIONS_SHOWN}",
+        (student_id, utc_now().strftime(UTC_FORMAT)),
+    )
+    return [dict(row, outcomes=session_outcomes_for(row)) for row in rows]
+
+
+@app.route("/admin/sessions/<int:session_id>/<outcome>", methods=["GET", "POST"])
+@role_required("admin")
+def admin_session_action(session_id, outcome):
+    if outcome not in SESSION_OUTCOMES:
+        abort(404)
+    booked = admin_session(session_id)
+    if booked is None:
+        abort(404)
+
+    def show(error=None, typed="", status=200):
+        problem = session_outcome_problem(booked, outcome)
+        return render_template(
+            "admin_session_action.html", session_row=booked, outcome=outcome, details=SESSION_OUTCOMES[outcome],
+            allowed=problem is None, error=error or problem, typed=typed, max_length=MAX_ADMIN_REASON_LENGTH,
+            past_labels=PAST_LABELS,
+            # Decision 3: switching a mark after a no-show refund leaves the hours as they are, so the page says so.
+            switching_after_no_show=bool(booked["has_no_show"]) and outcome != "no-show",
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if session_outcome_problem(booked, outcome) is not None:
+        # Checked again on submit: the session may have changed since the page loaded.
+        return show(status=400)
+
+    typed = request.form.get("reason", "")
+    reason, error = clean_admin_reason(typed)
+    if error:
+        return show(error, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+
+    now = utc_now().strftime(UTC_FORMAT)
+    new_status = SESSION_OUTCOMES[outcome]["status"]
+    old_status = booked["status"]
+    try:
+        with db.transaction() as con:
+            if outcome == "no-show":
+                # Missed, from any state but cancelled (an unmarked, Completed, or already Missed session), and only
+                # if no no-show was recorded yet (schema.sql's admin_actions_one_no_show_per_session is a second lock).
+                changed = con.execute(
+                    "UPDATE sessions SET status = 'missed' WHERE id = ? AND status <> 'cancelled' AND end_at <= ? "
+                    "AND NOT EXISTS (SELECT 1 FROM admin_actions "
+                    "WHERE action = 'tutor_no_show' AND session_id = sessions.id)",
+                    (session_id, now),
+                ).rowcount
+                if changed != 1:
+                    raise UndoAdminChange()
+                # The hours go back through the purchase's admin adjustment, the same column step 3 uses, so the
+                # balance math stays purchased + adjusted - used everywhere. Only an active purchase gets them.
+                if con.execute(
+                    "UPDATE purchases SET minutes_adjusted = minutes_adjusted + ? WHERE id = ? AND status = 'active'",
+                    (booked["minutes"], booked["purchase_id"]),
+                ).rowcount != 1:
+                    # The session already changed above. Raising undoes it too, so it is all or nothing.
+                    raise UndoAdminChange()
+                # Two records, one per change: the no-show on the session, and the hours on the purchase.
+                con.execute(
+                    "INSERT INTO admin_actions (admin_id, action, user_id, session_id, reason, created_at, updated_at) "
+                    "VALUES (?, 'tutor_no_show', ?, ?, ?, ?, ?)",
+                    (g.user["id"], booked["student_id"], session_id, reason, now, now),
+                )
+                con.execute(
+                    "INSERT INTO admin_actions (admin_id, action, user_id, purchase_id, session_id, minutes_change, "
+                    "reason, created_at, updated_at) VALUES (?, 'adjust_minutes', ?, ?, ?, ?, ?, ?, ?)",
+                    (g.user["id"], booked["student_id"], booked["purchase_id"], session_id, booked["minutes"],
+                     reason, now, now),
+                )
+            else:
+                # Repeats the page's rules: ended, not cancelled, and still in the state the page saw.
+                if con.execute(
+                    "UPDATE sessions SET status = ? WHERE id = ? AND status = ? "
+                    "AND status IN ('upcoming', 'completed', 'missed') AND end_at <= ?",
+                    (new_status, session_id, old_status, now),
+                ).rowcount != 1:
+                    raise UndoAdminChange()
+                # From unmarked it is a first mark; from the other mark it is a correction.
+                code = ("mark_" if old_status == "upcoming" else "change_to_") + new_status
+                con.execute(
+                    "INSERT INTO admin_actions (admin_id, action, user_id, session_id, reason, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (g.user["id"], code, booked["student_id"], session_id, reason, now, now),
+                )
+        changed = 1
+    except UndoAdminChange:
+        # db.transaction() undid every write made inside the block before the exception got here.
+        changed = 0
+    if changed != 1:
+        booked = admin_session(session_id)
+        return show(SESSION_CHANGED_ERROR, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+
+    flash(f"{booked['student_first']} {booked['student_last']}, {boston_time(booked['start_at'])}: "
+          f"{SESSION_OUTCOMES[outcome]['done']}")
+    # Back to the student's admin page, where the session and the hours can be checked.
+    return redirect(url_for("admin_student_page", student_id=booked["student_id"]))
+
+
+# ============================================================
+# Admin: message logs (milestone 8, step 5, Budom's decisions)
+#   /admin/conversations/<conversation_id>    GET: the reason form, or the whole thread while unlocked
+#                                             POST: record the reason, which unlocks the thread for a while
+# Many students are minors, so reading their messages is on record every time (decision 2): an admin types a
+# reason, which is saved as a view_conversation record, and that unlocks the thread for that admin for
+# ADMIN_READ_ACCESS_MINUTES (decision 3). Admins can only read: no send form, and reading never moves anyone's
+# read marker, so nobody's "New" count changes and nobody is notified (decision 4). The whole thread is shown,
+# oldest first, with no cap (decision 5).
+# ============================================================
+
+# Decision 3: how long one reason unlocks one thread for one admin.
+ADMIN_READ_ACCESS_MINUTES = 30
+
+# How each writer is named in the admin log: full name and role, so it is always clear who wrote what.
+ADMIN_SENDER_ROLE_WORDS = {"student": "student", "parent": "parent", "tutor": "tutor"}
+
+
+def admin_student_threads(student_id):
+    """One student's threads, newest activity first, with the tutor's name and the number of messages."""
+    return db.query(
+        """
+        SELECT conversations.id, conversations.updated_at,
+               tutors.first_name AS tutor_first, tutors.last_name AS tutor_last,
+               (SELECT count(*) FROM messages WHERE messages.conversation_id = conversations.id) AS message_count
+        FROM conversations
+        JOIN users AS tutors ON tutors.id = conversations.tutor_id
+        WHERE conversations.student_id = ?
+        ORDER BY conversations.updated_at DESC, conversations.id DESC
+        """,
+        (student_id,),
+    )
+
+
+def admin_read_access_until(conversation_id):
+    """When the logged-in admin's access to this thread ends, as UTC text, or None if it is locked.
+
+    Access comes from this admin's own newest view_conversation record for this thread. Another admin's reason
+    never unlocks it, so every admin who reads has their own reason on record.
+    """
+    row = db.query(
+        "SELECT max(created_at) AS unlocked_at FROM admin_actions "
+        "WHERE action = 'view_conversation' AND conversation_id = ? AND admin_id = ?",
+        (conversation_id, g.user["id"]),
+        one=True,
+    )
+    if row["unlocked_at"] is None:
+        return None
+    unlocked_at = datetime.strptime(row["unlocked_at"], UTC_FORMAT).replace(tzinfo=timezone.utc)
+    until = unlocked_at + timedelta(minutes=ADMIN_READ_ACCESS_MINUTES)
+    # Still open only while "now" is before the end.
+    return until.strftime(UTC_FORMAT) if utc_now() < until else None
+
+
+@app.route("/admin/conversations/<int:conversation_id>", methods=["GET", "POST"])
+@role_required("admin")
+def admin_conversation(conversation_id):
+    if conversation_id > SQLITE_MAX_INTEGER:
+        abort(404)
+    thread = db.query(
+        """
+        SELECT conversations.id, conversations.student_id,
+               students.first_name AS student_first, students.last_name AS student_last,
+               tutors.first_name AS tutor_first, tutors.last_name AS tutor_last
+        FROM conversations
+        JOIN users AS students ON students.id = conversations.student_id
+        JOIN users AS tutors ON tutors.id = conversations.tutor_id
+        WHERE conversations.id = ?
+        """,
+        (conversation_id,),
+        one=True,
+    )
+    if thread is None:
+        abort(404)
+
+    def show_locked(error=None, typed="", status=200):
+        # The reason form. Nothing from the thread is shown, not even a preview, until a reason is on record.
+        return render_template(
+            "admin_conversation.html", thread=thread, unlocked=False, error=error, typed=typed,
+            max_length=MAX_ADMIN_REASON_LENGTH, access_minutes=ADMIN_READ_ACCESS_MINUTES,
+        ), status
+
+    if request.method == "POST":
+        typed = request.form.get("reason", "")
+        reason, error = clean_admin_reason(typed)
+        if error:
+            return show_locked(error, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+        now = utc_now().strftime(UTC_FORMAT)
+        db.execute(
+            "INSERT INTO admin_actions (admin_id, action, user_id, conversation_id, reason, created_at, updated_at) "
+            "VALUES (?, 'view_conversation', ?, ?, ?, ?, ?)",
+            (g.user["id"], thread["student_id"], conversation_id, reason, now, now),
+        )
+        # Back to the same address as a fresh GET, so a browser refresh never records the reason twice.
+        return redirect(url_for("admin_conversation", conversation_id=conversation_id))
+
+    access_until = admin_read_access_until(conversation_id)
+    if access_until is None:
+        return show_locked()
+
+    # Every message, oldest first (decision 5). Full names and roles, never emails or phone numbers.
+    # Only reads: nothing here touches conversation_reads, so nobody's "New" marker moves (decision 4).
+    rows = db.query(
+        """
+        SELECT messages.body, messages.created_at,
+               senders.first_name, senders.last_name, senders.role
+        FROM messages
+        JOIN users AS senders ON senders.id = messages.sender_id
+        WHERE messages.conversation_id = ?
+        ORDER BY messages.id
+        """,
+        (conversation_id,),
+    )
+    messages = [
+        {
+            "body": row["body"], "created_at": row["created_at"],
+            "sender": f"{row['first_name']} {row['last_name']} ({ADMIN_SENDER_ROLE_WORDS.get(row['role'], row['role'])})",
+        }
+        for row in rows
+    ]
+    return render_template(
+        "admin_conversation.html", thread=thread, unlocked=True, messages=messages, access_until=access_until,
+    )

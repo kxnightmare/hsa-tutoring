@@ -1,0 +1,48 @@
+{#
+  admin_conversation.html: one message thread for admins, read-only (milestone 8, step 5, Budom's decisions).
+  Two states:
+    locked:   the reason form. Receives thread (id, student_id, student and tutor names), error, typed, max_length,
+              and access_minutes. Nothing from the thread itself is shown.
+    unlocked: the whole thread, oldest first. Receives thread, messages (body, created_at, sender), and
+              access_until (when this admin's access ends, UTC text).
+  There is never a send form here: admins only read.
+  Message text uses Jinja's automatic escaping, so anything typed (even HTML) appears as plain text.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Messages | Admin | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Messages: {{ thread.student_first }} {{ thread.student_last }} and {{ thread.tutor_first }} {{ thread.tutor_last }}</h1>
+
+    {% if not unlocked %}
+        <p>Reading a family's messages is recorded every time. Write why, and the thread opens for {{ access_minutes }} minutes.</p>
+        {% if error %}
+            <p class="form-error" role="alert">{{ error }}</p>
+        {% endif %}
+        <form class="auth-form" method="post" action="{{ url_for('admin_conversation', conversation_id=thread.id) }}" novalidate>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="reason">Reason</label>
+            <p class="form-hint" id="reason-hint">Required, like "Parent reported a concern". Saved in the admin record, which cannot be edited later.</p>
+            <input id="reason" name="reason" type="text" value="{{ typed }}" maxlength="{{ max_length }}" aria-describedby="reason-hint">
+            <button type="submit">Open messages</button>
+        </form>
+    {% else %}
+        <p class="muted">Read-only. Open until {{ access_until | boston_time }}. Reading here does not mark anything as read for the family or the tutor.</p>
+        {% if messages %}
+            <ol class="message-list" id="admin-messages">
+                {% for message in messages %}
+                    <li class="message">
+                        <p class="message-meta"><strong>{{ message.sender }}</strong> <span class="muted">· {{ message.created_at | boston_time }}</span></p>
+                        {# white-space: pre-line (styles.css) keeps line breaks without allowing any HTML. #}
+                        <p class="message-body">{{ message.body }}</p>
+                    </li>
+                {% endfor %}
+            </ol>
+        {% else %}
+            <p class="muted">No messages.</p>
+        {% endif %}
+    {% endif %}
+
+    <p class="muted"><a href="{{ url_for('admin_student_page', student_id=thread.student_id) }}">Back to {{ thread.student_first }}</a></p>
+{% endblock %}

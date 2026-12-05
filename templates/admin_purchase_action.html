@@ -1,0 +1,46 @@
+{#
+  admin_purchase_action.html: the confirm page before revoking or restoring a purchase (milestone 8, step 3,
+  Budom's decisions 4 and 5).
+  Receives: student (id, first_name, last_name), purchase (id, package_name, minutes_left), action ("revoke" or
+            "restore"), details (label, explain), allowed, error (one message, or None), typed (the reason to put
+            back after a mistake), max_length, and sessions (only when sessions block revoking: id, start_at,
+            minutes, tutor_first, tutor_last).
+#}
+{% extends "layout.html" %}
+
+{% block title %}{{ details.label }} package | Admin | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>{{ details.label }} {{ purchase.package_name }}?</h1>
+    <p class="muted">{{ student.first_name }} {{ student.last_name }} · {{ purchase.minutes_left | minutes_label }} left</p>
+
+    {% if error %}
+        <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+
+    {# Sessions that block revoking, each linked to its page, where an admin can cancel it. #}
+    {% if sessions %}
+        <ul class="session-list" id="blocking-sessions">
+            {% for item in sessions %}
+                <li>
+                    {{ item.start_at | boston_time }} (Boston time) · {{ item.minutes | minutes_label }} ·
+                    with {{ item.tutor_first }} {{ item.tutor_last }}
+                    <a class="child-action" href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">Open</a>
+                </li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+
+    {% if allowed %}
+        <p>{{ details.explain }}</p>
+        <form class="auth-form" method="post" action="{{ url_for('admin_purchase_action', student_id=student.id, purchase_id=purchase.id, action=action) }}" novalidate>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="reason">Reason</label>
+            <p class="form-hint" id="reason-hint">Required. Saved in the admin record, which cannot be edited later.</p>
+            <input id="reason" name="reason" type="text" value="{{ typed }}" maxlength="{{ max_length }}" aria-describedby="reason-hint">
+            <button type="submit">{{ details.label }}</button>
+        </form>
+    {% endif %}
+
+    <p class="muted"><a href="{{ url_for('admin_student_page', student_id=student.id) }}">Back to {{ student.first_name }}</a></p>
+{% endblock %}

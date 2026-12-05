@@ -1,0 +1,43 @@
+{#
+  admin_session_action.html: the confirm page before an admin marks a session, corrects a mark, or records a
+  tutor no-show (milestone 8, step 4, Budom's decisions).
+  Receives: session_row (id, student_id, start_at, minutes, status, student and tutor names, package_name),
+            outcome ("completed", "missed", or "no-show"), details (label, explain), allowed, error (one message,
+            or None), typed (the reason to put back after a mistake), max_length, past_labels (status to word),
+            and switching_after_no_show (True when a no-show refund already happened for this session).
+#}
+{% extends "layout.html" %}
+
+{% block title %}{{ details.label }} | Admin | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>{{ details.label }}?</h1>
+    <p class="muted">
+        {{ session_row.student_first }} {{ session_row.student_last }} with {{ session_row.tutor_first }} {{ session_row.tutor_last }} ·
+        {{ session_row.start_at | boston_time }} (Boston time) · {{ session_row.minutes | minutes_label }} ·
+        {{ session_row.package_name }}
+    </p>
+    {# Where the session stands now, in the same words the family's dashboard uses. #}
+    <p class="muted">Now: {{ past_labels.get(session_row.status, session_row.status | capitalize) }}</p>
+
+    {% if error %}
+        <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+
+    {% if allowed %}
+        <p>{{ details.explain }}</p>
+        {# Decision 3: correcting a mark never changes hours by itself. #}
+        {% if switching_after_no_show %}
+            <p>The hours given back for the tutor no-show stay with the package. To take them back, change the hours on the student's page.</p>
+        {% endif %}
+        <form class="auth-form" method="post" action="{{ url_for('admin_session_action', session_id=session_row.id, outcome=outcome) }}" novalidate>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="reason">Reason</label>
+            <p class="form-hint" id="reason-hint">Required. Saved in the admin record, which cannot be edited later.</p>
+            <input id="reason" name="reason" type="text" value="{{ typed }}" maxlength="{{ max_length }}" aria-describedby="reason-hint">
+            <button type="submit">{{ details.label }}</button>
+        </form>
+    {% endif %}
+
+    <p class="muted"><a href="{{ url_for('admin_student_page', student_id=session_row.student_id) }}">Back to {{ session_row.student_first }}</a></p>
+{% endblock %}
