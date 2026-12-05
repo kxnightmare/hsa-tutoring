@@ -18,7 +18,7 @@ import unittest
 
 # app.py refuses to start without a SECRET_KEY. On a computer without a .env file (like a fresh clone),
 # give it a harmless test value. setdefault does nothing if a real key is already set.
-os.environ.setdefault("SECRET_KEY", "test-only-not-secret")
+os.environ.setdefault("SECRET_KEY", "test-only-not-secret-at-least-32-characters")
 
 # Import the app and the db helper (app.py and db.py in the project folder).
 # These come after the SECRET_KEY line on purpose, because app.py checks for the key as soon as it loads.
