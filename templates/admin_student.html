@@ -1,0 +1,84 @@
+{#
+  admin_student.html: one student for admins: parents, every purchase with its hours, and the admin history
+  (milestone 8, step 3, Budom's decisions).
+  Receives: student (id, first_name, last_name, email or None, status, status_label), parents (first_name,
+            last_name, email), purchases (id, package_name, purchased_at, external_order_id, minutes_purchased,
+            minutes_adjusted, minutes_used, minutes_left, status, upcoming_count), and history (admin_action_rows).
+  Only admins reach this page. Changes happen on the confirm pages the buttons lead to, never here.
+#}
+{% extends "layout.html" %}
+
+{% block title %}{{ student.first_name }} {{ student.last_name }} | Admin | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>{{ student.first_name }} {{ student.last_name }}</h1>
+    <p class="muted">
+        {{ student.email or "No login (managed by a parent)" }}
+        {% if student.status != "active" %}· {{ student.status_label }}{% endif %}
+        · <a href="{{ url_for('student_dashboard', student_id=student.id) }}">Dashboard</a>
+    </p>
+    <p class="muted"><a href="{{ url_for('admin_home') }}">Back to admin</a></p>
+
+    <h2>Parents</h2>
+    {% if parents %}
+        <ul class="session-list" id="parents">
+            {% for parent in parents %}
+                <li>{{ parent.first_name }} {{ parent.last_name }} <span class="muted">· {{ parent.email }}</span></li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">No linked parents.</p>
+    {% endif %}
+
+    <h2>Packages</h2>
+    <p><a class="child-action" href="{{ url_for('admin_add_purchase', student_id=student.id) }}">Add package</a></p>
+    {% if purchases %}
+        <ul class="session-list" id="purchases">
+            {% for purchase in purchases %}
+                <li>
+                    <strong>{{ purchase.package_name }}</strong>
+                    {% if purchase.status == "revoked" %}<span class="muted">· Revoked</span>{% endif %}
+                    <span class="muted">· bought {{ purchase.purchased_at | boston_time }}</span>
+                    {% if purchase.external_order_id %}<span class="muted">· order {{ purchase.external_order_id }}</span>{% endif %}
+                    {#
+                      The four numbers, so the arithmetic can be checked by eye: purchased + adjusted - used = left.
+                      An adjustment is shown with its sign, so a correction that took time away is clear.
+                    #}
+                    <p class="muted">
+                        Bought {{ purchase.minutes_purchased | minutes_label }}
+                        {% if purchase.minutes_adjusted > 0 %}· adjusted +{{ purchase.minutes_adjusted | minutes_label }}
+                        {% elif purchase.minutes_adjusted < 0 %}· adjusted -{{ (0 - purchase.minutes_adjusted) | minutes_label }}{% endif %}
+                        · used {{ purchase.minutes_used | minutes_label }}
+                        · <strong>{{ purchase.minutes_left | minutes_label }} left</strong>
+                        {% if purchase.upcoming_count %}· {{ purchase.upcoming_count }} session{{ "s" if purchase.upcoming_count != 1 }} not ended yet{% endif %}
+                    </p>
+                    {% if purchase.status == "active" %}
+                        <a class="child-action" href="{{ url_for('admin_adjust_minutes', student_id=student.id, purchase_id=purchase.id) }}">Change hours</a>
+                        <a class="child-action" href="{{ url_for('admin_purchase_action', student_id=student.id, purchase_id=purchase.id, action='revoke') }}">Revoke</a>
+                    {% else %}
+                        <a class="child-action" href="{{ url_for('admin_purchase_action', student_id=student.id, purchase_id=purchase.id, action='restore') }}">Restore</a>
+                    {% endif %}
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">No packages yet.</p>
+    {% endif %}
+
+    {# Every admin change about this student, newest first, so the reason for any number above can be found. #}
+    <h2>Admin history</h2>
+    {% if history %}
+        <ul class="session-list" id="history">
+            {% for item in history %}
+                <li>
+                    <span class="muted">{{ item.created_at | boston_time }} ·</span>
+                    {{ item.admin_first }} {{ item.admin_last }} {{ item.words }}
+                    <strong>{{ item.target_first }} {{ item.target_last }}</strong>
+                    <span class="muted">· {{ item.reason }}</span>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">No admin changes yet.</p>
+    {% endif %}
+{% endblock %}

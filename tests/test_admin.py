@@ -136,16 +136,16 @@ class TestStudentList(AdminTestCase):
 
     def test_each_item_shows_email_status_and_dashboard_link(self):
         items = self.student_items(self.admin_page())
-        self.assertEqual(items[0], "José Diaz · josé@example.edu Dashboard")
-        self.assertEqual(items[1], "Sam Lee · sam@example.edu Dashboard")
+        self.assertEqual(items[0], "José Diaz · josé@example.edu Manage Dashboard")
+        self.assertEqual(items[1], "Sam Lee · sam@example.edu Manage Dashboard")
         # Deactivated students are listed (an admin may need to fix them) and labelled.
-        self.assertEqual(items[2], "Dee Park · dee@example.edu · Deactivated Dashboard")
+        self.assertEqual(items[2], "Dee Park · dee@example.edu · Deactivated Manage Dashboard")
         # A child with no login has no email.
-        self.assertEqual(items[3], "Maya Rivera · No login (managed by a parent) Dashboard")
+        self.assertEqual(items[3], "Maya Rivera · No login (managed by a parent) Manage Dashboard")
 
     def test_inactive_students_are_labelled(self):
         self.run_update("UPDATE users SET status = 'inactive' WHERE id = 1")
-        self.assertIn("Sam Lee · sam@example.edu · Inactive Dashboard", self.student_items(self.admin_page()))
+        self.assertIn("Sam Lee · sam@example.edu · Inactive Manage Dashboard", self.student_items(self.admin_page()))
 
     def test_dashboard_links_point_to_each_student(self):
         html = self.admin_page()

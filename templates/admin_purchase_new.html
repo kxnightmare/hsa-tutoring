@@ -1,0 +1,47 @@
+{#
+  admin_purchase_new.html: give a student a package (milestone 8, step 3, Budom's decision 3).
+  Receives: student (id, first_name, last_name), packages (id, name, minutes_included: active packages only),
+            error (one message, or None), form (what was typed: package_id, order_id, reason), max_reason_length,
+            and max_order_length.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Add package | Admin | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Add a package for {{ student.first_name }} {{ student.last_name }}</h1>
+
+    {% if error %}
+        <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+
+    {% if packages %}
+        <form class="auth-form" method="post" action="{{ url_for('admin_add_purchase', student_id=student.id) }}" novalidate>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            <label for="package_id">Package</label>
+            <select id="package_id" name="package_id">
+                <option value="">Choose a package</option>
+                {% for package in packages %}
+                    <option value="{{ package.id }}" {% if package.id == form.package_id %}selected{% endif %}>
+                        {{ package.name }} ({{ package.minutes_included | minutes_label }})
+                    </option>
+                {% endfor %}
+            </select>
+
+            <label for="order_id">Shopify order number (optional)</label>
+            <input id="order_id" name="order_id" type="text" value="{{ form.order_id or '' }}" maxlength="{{ max_order_length }}">
+
+            <label for="reason">Reason</label>
+            <p class="form-hint" id="reason-hint">Required, like "Paid by check" or "Scholarship". Saved in the admin record, which cannot be edited later.</p>
+            <input id="reason" name="reason" type="text" value="{{ form.reason or '' }}" maxlength="{{ max_reason_length }}"
+                   aria-describedby="reason-hint">
+
+            <button type="submit">Add package</button>
+        </form>
+    {% else %}
+        <p class="muted">No packages are for sale right now.</p>
+    {% endif %}
+
+    <p class="muted"><a href="{{ url_for('admin_student_page', student_id=student.id) }}">Back to {{ student.first_name }}</a></p>
+{% endblock %}

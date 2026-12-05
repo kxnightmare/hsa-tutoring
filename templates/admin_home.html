@@ -43,6 +43,8 @@
                     <span class="muted">· {{ student.email or "No login (managed by a parent)" }}</span>
                     {# Active is the normal case, so only the other two statuses are written out. #}
                     {% if student.status != "active" %}<span class="muted">· {{ student.status_label }}</span>{% endif %}
+                    {# Manage (step 3): parents, packages, and hours. #}
+                    <a class="child-action" href="{{ url_for('admin_student_page', student_id=student.id) }}">Manage</a>
                     {# can_act_for lets an admin open any student's dashboard, deactivated ones included. #}
                     <a class="child-action" href="{{ url_for('student_dashboard', student_id=student.id) }}">Dashboard</a>
                 </li>

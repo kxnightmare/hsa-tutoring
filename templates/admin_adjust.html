@@ -1,0 +1,45 @@
+{#
+  admin_adjust.html: add or remove hours on one purchase (milestone 8, step 3, Budom's decisions 1 and 2).
+  Receives: student (id, first_name, last_name), purchase (id, package_name, minutes_left, status), allowed
+            (the form is shown only for an active purchase), error (one message, or None), form (what was typed:
+            direction, hours, reason), max_hours, and max_reason_length.
+#}
+{% extends "layout.html" %}
+
+{% block title %}Change hours | Admin | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Change hours: {{ purchase.package_name }}</h1>
+    <p class="muted">{{ student.first_name }} {{ student.last_name }} · {{ purchase.minutes_left | minutes_label }} left now</p>
+
+    {% if error %}
+        <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+
+    {% if allowed %}
+        <form class="auth-form" method="post" action="{{ url_for('admin_adjust_minutes', student_id=student.id, purchase_id=purchase.id) }}" novalidate>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+            {# Two choices instead of a minus sign, so a forgotten "-" can never add hours by mistake. #}
+            <fieldset>
+                <legend>Add or remove</legend>
+                <label class="checkbox"><input type="radio" name="direction" value="add" {% if form.direction == "add" %}checked{% endif %}> Add hours</label>
+                <label class="checkbox"><input type="radio" name="direction" value="remove" {% if form.direction == "remove" %}checked{% endif %}> Remove hours</label>
+            </fieldset>
+
+            <label for="hours">Hours</label>
+            <p class="form-hint" id="hours-hint">Half-hour steps, like 0.5, 1, or 2.5. At most {{ max_hours }} at once.</p>
+            <input id="hours" name="hours" type="text" inputmode="decimal" value="{{ form.hours or '' }}" maxlength="6"
+                   aria-describedby="hours-hint">
+
+            <label for="reason">Reason</label>
+            <p class="form-hint" id="reason-hint">Required. Saved in the admin record, which cannot be edited later.</p>
+            <input id="reason" name="reason" type="text" value="{{ form.reason or '' }}" maxlength="{{ max_reason_length }}"
+                   aria-describedby="reason-hint">
+
+            <button type="submit">Save</button>
+        </form>
+    {% endif %}
+
+    <p class="muted"><a href="{{ url_for('admin_student_page', student_id=student.id) }}">Back to {{ student.first_name }}</a></p>
+{% endblock %}

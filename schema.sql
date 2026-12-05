@@ -1831,12 +1831,21 @@ CREATE TABLE admin_actions (
     admin_id INTEGER NOT NULL REFERENCES users(id),
 
     -- What was done. Only these exact codes are allowed; app.py turns each into words for the page.
+    -- Step 2: the six tutor actions. Step 3: the four purchase actions (packages and hours).
     action TEXT NOT NULL CHECK (action IN (
-        'approve_tutor', 'reject_tutor', 'hide_tutor', 'show_tutor', 'deactivate_tutor', 'reactivate_tutor'
+        'approve_tutor', 'reject_tutor', 'hide_tutor', 'show_tutor', 'deactivate_tutor', 'reactivate_tutor',
+        'add_purchase', 'adjust_minutes', 'revoke_purchase', 'restore_purchase'
     )),
 
-    -- The account the change was about.
+    -- The account the change was about. For a purchase action, the student who owns the purchase.
     user_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- The purchase a purchase action was about (step 3). Empty for tutor actions. Trigger below.
+    purchase_id INTEGER REFERENCES purchases(id),
+
+    -- How many minutes an adjust_minutes action added (positive) or took away (negative). Never 0, since a
+    -- change of nothing is not a change. Empty for every other action. Trigger below.
+    minutes_change INTEGER CHECK (minutes_change IS NULL OR (typeof(minutes_change) = 'integer' AND minutes_change <> 0)),
 
     -- Why (Budom's decision: required for every action). One line of text:
     --   no spaces at the start or end     app.py trims them first, so this is only a safety net
@@ -1872,6 +1881,27 @@ FOR EACH ROW WHEN NEW.action LIKE '%\_tutor' ESCAPE '\'
     AND (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'tutor'
 BEGIN
     SELECT RAISE(ABORT, 'A tutor action must be about a tutor account.');
+END;
+
+-- A purchase action must name a purchase, and that purchase must belong to the student in user_id, so the record
+-- can never point at someone else's package. A tutor action names no purchase.
+CREATE TRIGGER admin_actions_purchase_matches
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN
+    (NEW.action IN ('add_purchase', 'adjust_minutes', 'revoke_purchase', 'restore_purchase')
+     AND (SELECT student_id FROM purchases WHERE id = NEW.purchase_id) IS NOT NEW.user_id)
+    OR (NEW.action NOT IN ('add_purchase', 'adjust_minutes', 'revoke_purchase', 'restore_purchase')
+        AND NEW.purchase_id IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'A purchase action must name a purchase of that student, and only purchase actions can.');
+END;
+
+-- Only an hours change carries an amount, and it always does.
+CREATE TRIGGER admin_actions_minutes_change_only_for_adjustments
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN (NEW.action = 'adjust_minutes') <> (NEW.minutes_change IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'Only an hours change records an amount, and it must.');
 END;
 
 -- A record is final: no edits of any column.

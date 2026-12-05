@@ -10,8 +10,14 @@ import secrets
 # sqlite3 is imported here only to recognize its IntegrityError (a write the database refused).
 import sqlite3
 
+# re checks that a typed amount of hours has the expected shape (admin hours changes, milestone 8).
+import re
+
 # datetime and timezone read the UTC times stored in the database.
 from datetime import datetime, timedelta, timezone
+
+# Decimal does exact decimal math, so 1.5 hours is exactly 90 minutes (plain floats can be slightly off).
+from decimal import Decimal
 
 # wraps keeps a decorated page function's real name, so url_for("account") still finds it after wrapping.
 from functools import wraps
@@ -4028,25 +4034,481 @@ def admin_tutor_action(tutor_id, action):
 # How many records the admin home shows.
 RECENT_ADMIN_ACTIONS_SHOWN = 20
 
-# Each admin_actions code in words, for the list.
+# Each tutor action in words, for the lists. Purchase actions (step 3) are described by admin_action_words,
+# because their words include the package name and the amount.
 ADMIN_ACTION_WORDS = {
     "approve_tutor": "approved tutor", "reject_tutor": "rejected tutor", "hide_tutor": "hid tutor",
     "show_tutor": "showed tutor", "deactivate_tutor": "deactivated tutor", "reactivate_tutor": "reactivated tutor",
 }
 
 
-def recent_admin_actions():
-    """The newest RECENT_ADMIN_ACTIONS_SHOWN records, newest first, with both people's names."""
+def admin_action_words(row):
+    """The words between the admin's name and the account's name, like "added 1 hour to Math (10 hours) for"."""
+    code = row["action"]
+    if code in ADMIN_ACTION_WORDS:
+        return ADMIN_ACTION_WORDS[code]
+    package = row["package_name"]
+    if code == "add_purchase":
+        return f"added the package {package} for"
+    if code == "adjust_minutes":
+        change = row["minutes_change"]
+        if change > 0:
+            return f"added {minutes_label(change)} to {package} for"
+        return f"removed {minutes_label(-change)} from {package} for"
+    if code == "revoke_purchase":
+        return f"revoked {package} for"
+    if code == "restore_purchase":
+        return f"restored {package} for"
+    # A code added to schema.sql later shows as itself until words are written for it.
+    return code
+
+
+def admin_action_rows(where="1 = 1", params=(), limit=RECENT_ADMIN_ACTIONS_SHOWN):
+    """admin_actions records, newest first, with both people's names, the package name, and the words.
+
+    where is one fixed condition from Python (never anything a visitor typed); its values go in params.
+    """
     rows = db.query(
         f"""
-        SELECT admin_actions.action, admin_actions.reason, admin_actions.created_at,
+        SELECT admin_actions.action, admin_actions.reason, admin_actions.created_at, admin_actions.minutes_change,
                admins.first_name AS admin_first, admins.last_name AS admin_last,
-               targets.first_name AS target_first, targets.last_name AS target_last
+               targets.first_name AS target_first, targets.last_name AS target_last,
+               packages.name AS package_name
         FROM admin_actions
         JOIN users AS admins ON admins.id = admin_actions.admin_id
         JOIN users AS targets ON targets.id = admin_actions.user_id
+        LEFT JOIN purchases ON purchases.id = admin_actions.purchase_id
+        LEFT JOIN packages ON packages.id = purchases.package_id
+        WHERE {where}
         ORDER BY admin_actions.id DESC
-        LIMIT {RECENT_ADMIN_ACTIONS_SHOWN}
-        """
+        LIMIT {int(limit)}
+        """,
+        params,
     )
-    return [dict(row, words=ADMIN_ACTION_WORDS.get(row["action"], row["action"])) for row in rows]
+    return [dict(row, words=admin_action_words(row)) for row in rows]
+
+
+def recent_admin_actions():
+    """The newest RECENT_ADMIN_ACTIONS_SHOWN records from every admin, for the admin home."""
+    return admin_action_rows()
+
+
+# ============================================================
+# Admin: one student's packages and hours (milestone 8, step 3, Budom's decisions)
+#   /admin/students/<id>                                     the student, parents, purchases, and admin history
+#   /admin/students/<id>/purchases/new                       give the student a package
+#   /admin/students/<id>/purchases/<purchase_id>/adjust      add or remove hours
+#   /admin/students/<id>/purchases/<purchase_id>/<action>    revoke or restore a purchase
+# Minutes are whole numbers everywhere (schema.sql). Admins type hours in half-hour steps, turned into minutes here.
+# Every change is saved in one transaction with its admin_actions record, like the tutor actions in step 2.
+# ============================================================
+
+# Budom's decision 2: at most this many hours added or removed in one change, to catch typos.
+MAX_ADJUST_HOURS = 20
+MAX_ADJUST_MINUTES = MAX_ADJUST_HOURS * 60
+
+# Budom's decision 1: hours in half-hour steps, so every amount is a whole number of 30-minute blocks.
+ADJUST_STEP_MINUTES = 30
+
+# The shape a typed amount must have: up to three digits, optionally a dot and up to two more digits ("2", "1.5",
+# "0.50", ".5"). [0-9] on purpose instead of \d, because \d also accepts digits from other alphabets.
+HOURS_PATTERN = re.compile(r"[0-9]{1,3}(\.[0-9]{1,2})?|\.[0-9]{1,2}")
+
+# Giving the same package to the same student twice within this many seconds is refused as a likely double click.
+ADD_PURCHASE_REPEAT_SECONDS = 60
+
+# A Shopify order number: optional, at most this long, no spaces (schema.sql has the same rules).
+MAX_ORDER_ID_LENGTH = 100
+
+HOURS_EMPTY_ERROR = "Enter how many hours."
+HOURS_FORMAT_ERROR = "Enter hours as a number, like 1 or 1.5."
+HOURS_STEP_ERROR = "Use half-hour steps, like 0.5, 1, or 2.5."
+HOURS_ZERO_ERROR = "Enter more than 0 hours."
+HOURS_TOO_MANY_ERROR = f"At most {MAX_ADJUST_HOURS} hours can be changed at once. Make bigger changes in steps."
+DIRECTION_ERROR = "Choose whether to add or remove hours."
+PURCHASE_NOT_ACTIVE_ERROR = "This package is revoked. Restore it first to change its hours."
+PURCHASE_CHANGED_ERROR = "This package changed since the page loaded. Check the numbers and try again."
+PACKAGE_CHOICE_ERROR = "Choose a package."
+ORDER_ID_ERROR = f"An order number has no spaces and at most {MAX_ORDER_ID_LENGTH} characters."
+ORDER_ID_TAKEN_ERROR = "That order number is already on another purchase."
+ADD_PURCHASE_REPEAT_ERROR = (
+    f"This package was just given to this student. To give a second one, wait {ADD_PURCHASE_REPEAT_SECONDS} "
+    "seconds and try again."
+)
+ADJUST_REPEAT_ERROR = (
+    f"This exact change was just made to this package. To make it again, wait {ADD_PURCHASE_REPEAT_SECONDS} "
+    "seconds and try again."
+)
+REVOKE_BLOCKED_ERROR = "This package has sessions that have not ended yet. Cancel them first, or wait until they end."
+PURCHASE_ACTION_NOT_ALLOWED_ERROR = "This can't be done to this package right now. Go back to the student to see where it stands."
+
+# Revoke and restore: the button label, the admin_actions code, the message after it worked, and what it does.
+PURCHASE_ACTIONS = {
+    "revoke": {
+        "label": "Revoke", "code": "revoke_purchase", "done": "Revoked. It can no longer be used to book.",
+        "explain": "The package stops counting: it cannot be used to book and leaves the family's dashboard. "
+                   "Nothing is deleted, and it can be restored.",
+    },
+    "restore": {
+        "label": "Restore", "code": "restore_purchase", "done": "Restored. It can be used to book again.",
+        "explain": "The package counts again: it can be used to book and shows on the family's dashboard.",
+    },
+}
+
+# One student's purchases with every number the admin pages need. minutes_left is calculated, never stored.
+# upcoming_count counts sessions on the purchase that have not ended yet, which block revoking (decision 4).
+# The first ? is the current time. {where} is one fixed condition from Python.
+ADMIN_PURCHASE_SQL = """
+    SELECT purchases.id, purchases.student_id, purchases.status, purchases.purchased_at, purchases.external_order_id,
+           purchases.minutes_purchased, purchases.minutes_adjusted, purchases.minutes_used,
+           purchases.minutes_purchased + purchases.minutes_adjusted - purchases.minutes_used AS minutes_left,
+           packages.name AS package_name,
+           (SELECT count(*) FROM sessions
+            WHERE sessions.purchase_id = purchases.id AND sessions.status = 'upcoming' AND sessions.end_at > ?)
+               AS upcoming_count
+    FROM purchases
+    JOIN packages ON packages.id = purchases.package_id
+    WHERE {where}
+"""
+
+
+def admin_student(student_id):
+    """One student account (any status) with the columns admin pages show, or None. Never the password hash."""
+    if student_id > SQLITE_MAX_INTEGER:
+        return None
+    return db.query(
+        "SELECT id, first_name, last_name, email, status FROM users WHERE id = ? AND role = 'student'",
+        (student_id,),
+        one=True,
+    )
+
+
+def admin_purchase(student_id, purchase_id):
+    """One purchase, only if it belongs to this student, or None. Checking both ids means changing either number
+    in the address can never reach another student's package."""
+    if purchase_id > SQLITE_MAX_INTEGER:
+        return None
+    return db.query(
+        ADMIN_PURCHASE_SQL.format(where="purchases.id = ? AND purchases.student_id = ?"),
+        (utc_now().strftime(UTC_FORMAT), purchase_id, student_id),
+        one=True,
+    )
+
+
+def parse_hours(text):
+    """Turn typed hours into whole minutes. Returns (minutes, None), or (None, error message).
+
+    Accepts "1", "1.5", "0.50", ".5". Refuses anything else, amounts that are not whole half-hours, 0, and more than
+    MAX_ADJUST_HOURS. Decimal keeps the math exact: Decimal("1.5") * 60 is exactly 90.
+    """
+    text = text.strip()
+    if not text:
+        return None, HOURS_EMPTY_ERROR
+    if not HOURS_PATTERN.fullmatch(text):
+        return None, HOURS_FORMAT_ERROR
+    minutes = Decimal(text) * 60
+    # Not a whole number of minutes (like 0.01 hours), or not a whole number of half-hours (like 0.25 hours).
+    if minutes != minutes.to_integral_value() or int(minutes) % ADJUST_STEP_MINUTES != 0:
+        return None, HOURS_STEP_ERROR
+    minutes = int(minutes)
+    if minutes == 0:
+        return None, HOURS_ZERO_ERROR
+    if minutes > MAX_ADJUST_MINUTES:
+        return None, HOURS_TOO_MANY_ERROR
+    return minutes, None
+
+
+def clean_order_id(text):
+    """Check an optional Shopify order number. Returns (order id or None, None), or (None, error message)."""
+    text = text.strip()
+    if not text:
+        return None, None
+    # No spaces, tabs, or line breaks inside, no other control characters, and not too long.
+    if len(text) > MAX_ORDER_ID_LENGTH or any(character.isspace() or ord(character) < 32 for character in text):
+        return None, ORDER_ID_ERROR
+    return text, None
+
+
+@app.route("/admin/students/<int:student_id>")
+@role_required("admin")
+def admin_student_page(student_id):
+    student = admin_student(student_id)
+    if student is None:
+        abort(404)
+
+    # Parents with an active link, so HSA knows who to contact about the packages.
+    parents = db.query(
+        """
+        SELECT users.first_name, users.last_name, users.email
+        FROM parent_students
+        JOIN users ON users.id = parent_students.parent_id
+        WHERE parent_students.student_id = ? AND parent_students.status = 'active'
+        ORDER BY users.last_name, users.first_name, users.id
+        """,
+        (student_id,),
+    )
+
+    # Every purchase, revoked ones included (an admin needs to see them to restore them). Oldest first, the same
+    # order booking picks from and the dashboard shows.
+    purchases = db.query(
+        ADMIN_PURCHASE_SQL.format(where="purchases.student_id = ?") + " ORDER BY purchases.purchased_at, purchases.id",
+        (utc_now().strftime(UTC_FORMAT), student_id),
+    )
+
+    return render_template(
+        "admin_student.html",
+        student=dict(student, status_label=ACCOUNT_STATUS_LABELS.get(student["status"], student["status"])),
+        parents=parents,
+        purchases=purchases,
+        # Every admin change about this student, newest first.
+        history=admin_action_rows("admin_actions.user_id = ?", (student_id,), limit=100),
+    )
+
+
+@app.route("/admin/students/<int:student_id>/purchases/new", methods=["GET", "POST"])
+@role_required("admin")
+def admin_add_purchase(student_id):
+    student = admin_student(student_id)
+    if student is None:
+        abort(404)
+    # Only packages that are for sale can be given. minutes_included is shown so the admin knows what it holds.
+    packages = db.query("SELECT id, name, minutes_included FROM packages WHERE status = 'active' ORDER BY name, id")
+
+    def show(error=None, form=None, status=200):
+        # form: what was typed, put back after a mistake (package_id, order_id, reason).
+        return render_template(
+            "admin_purchase_new.html", student=student, packages=packages, error=error, form=form or {},
+            max_reason_length=MAX_ADMIN_REASON_LENGTH, max_order_length=MAX_ORDER_ID_LENGTH,
+        ), status
+
+    if request.method == "GET":
+        return show()
+
+    # type=int turns "3" into 3, and anything else into None.
+    package_id = request.form.get("package_id", type=int)
+    typed = {
+        "package_id": package_id,
+        "order_id": request.form.get("order_id", "")[:MAX_ORDER_ID_LENGTH],
+        "reason": request.form.get("reason", "")[:MAX_ADMIN_REASON_LENGTH],
+    }
+    if package_id not in {package["id"] for package in packages}:
+        return show(PACKAGE_CHOICE_ERROR, typed, 400)
+    order_id, error = clean_order_id(request.form.get("order_id", ""))
+    if error:
+        return show(error, typed, 400)
+    reason, error = clean_admin_reason(request.form.get("reason", ""))
+    if error:
+        return show(error, typed, 400)
+
+    now = utc_now()
+    now_text = now.strftime(UTC_FORMAT)
+    repeat_since = (now - timedelta(seconds=ADD_PURCHASE_REPEAT_SECONDS)).strftime(UTC_FORMAT)
+    try:
+        with db.transaction() as con:
+            # A double click (or two admins at once) would give the same package twice. The same package for the
+            # same student within the last minute is refused; a second one can be given after that.
+            repeat = con.execute(
+                """
+                SELECT 1 FROM admin_actions
+                JOIN purchases ON purchases.id = admin_actions.purchase_id
+                WHERE admin_actions.action = 'add_purchase' AND admin_actions.user_id = ?
+                  AND purchases.package_id = ? AND admin_actions.created_at > ?
+                """,
+                (student_id, package_id, repeat_since),
+            ).fetchone()
+            if repeat:
+                purchase_id = None
+            else:
+                # The minutes are copied from the package at this moment (schema.sql: later price or size changes
+                # never touch what was already given). INSERT ... SELECT adds nothing if the package was retired
+                # since the page loaded.
+                cursor = con.execute(
+                    """
+                    INSERT INTO purchases (student_id, package_id, minutes_purchased, external_order_id,
+                                           purchased_at, created_at, updated_at)
+                    SELECT ?, id, minutes_included, ?, ?, ?, ? FROM packages WHERE id = ? AND status = 'active'
+                    """,
+                    (student_id, order_id, now_text, now_text, now_text, package_id),
+                )
+                purchase_id = cursor.lastrowid if cursor.rowcount == 1 else None
+                if purchase_id is not None:
+                    con.execute(
+                        "INSERT INTO admin_actions (admin_id, action, user_id, purchase_id, reason, created_at, updated_at) "
+                        "VALUES (?, 'add_purchase', ?, ?, ?, ?, ?)",
+                        (g.user["id"], student_id, purchase_id, reason, now_text, now_text),
+                    )
+    except sqlite3.IntegrityError as error:
+        # The order number is UNIQUE in schema.sql. Any other refusal is unexpected and goes on as a normal error.
+        if "external_order_id" not in str(error):
+            raise
+        return show(ORDER_ID_TAKEN_ERROR, typed, 400)
+
+    if repeat:
+        return show(ADD_PURCHASE_REPEAT_ERROR, typed, 400)
+    if purchase_id is None:
+        # The package was retired between loading the page and sending it.
+        return show(PACKAGE_CHOICE_ERROR, typed, 400)
+
+    flash("Package added.")
+    return redirect(url_for("admin_student_page", student_id=student_id))
+
+
+@app.route("/admin/students/<int:student_id>/purchases/<int:purchase_id>/adjust", methods=["GET", "POST"])
+@role_required("admin")
+def admin_adjust_minutes(student_id, purchase_id):
+    student = admin_student(student_id)
+    purchase = admin_purchase(student_id, purchase_id) if student else None
+    if purchase is None:
+        abort(404)
+
+    def show(error=None, form=None, status=200):
+        # Hours can only change on an active purchase (restore a revoked one first).
+        allowed = purchase["status"] == "active"
+        if not allowed and error is None:
+            error = PURCHASE_NOT_ACTIVE_ERROR
+        return render_template(
+            "admin_adjust.html", student=student, purchase=purchase, allowed=allowed, error=error,
+            form=form or {"direction": "add"}, max_hours=MAX_ADJUST_HOURS, max_reason_length=MAX_ADMIN_REASON_LENGTH,
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if purchase["status"] != "active":
+        return show(status=400)
+
+    direction = request.form.get("direction", "")
+    typed = {
+        "direction": direction,
+        "hours": request.form.get("hours", "")[:20],
+        "reason": request.form.get("reason", "")[:MAX_ADMIN_REASON_LENGTH],
+    }
+    if direction not in ("add", "remove"):
+        return show(DIRECTION_ERROR, typed, 400)
+    minutes, error = parse_hours(request.form.get("hours", ""))
+    if error:
+        return show(error, typed, 400)
+    reason, error = clean_admin_reason(request.form.get("reason", ""))
+    if error:
+        return show(error, typed, 400)
+
+    # Positive adds, negative removes. Removing more than is left would make the balance negative.
+    change = minutes if direction == "add" else -minutes
+    if purchase["minutes_left"] + change < 0:
+        return show(
+            f"Only {minutes_label(purchase['minutes_left'])} left on this package, so at most that can be removed.",
+            typed, 400,
+        )
+
+    now_time = utc_now()
+    now = now_time.strftime(UTC_FORMAT)
+    repeat_since = (now_time - timedelta(seconds=ADD_PURCHASE_REPEAT_SECONDS)).strftime(UTC_FORMAT)
+    with db.transaction() as con:
+        # A double click would make the same change twice. The same amount on the same purchase within the last
+        # minute is refused as a likely double click (the same rule as giving a package).
+        repeat = con.execute(
+            "SELECT 1 FROM admin_actions WHERE action = 'adjust_minutes' AND purchase_id = ? AND minutes_change = ? "
+            "AND created_at > ?",
+            (purchase_id, change, repeat_since),
+        ).fetchone()
+        if repeat:
+            return show(ADJUST_REPEAT_ERROR, typed, 400)
+        # The rules are repeated inside the UPDATE (this student's purchase, still active, balance stays at 0 or
+        # more), so a booking made while the page was open can never push the balance below zero.
+        # The purchases CHECK in schema.sql is a third lock on the same rule.
+        changed = con.execute(
+            """
+            UPDATE purchases SET minutes_adjusted = minutes_adjusted + ?
+            WHERE id = ? AND student_id = ? AND status = 'active'
+              AND minutes_purchased + minutes_adjusted + ? - minutes_used >= 0
+            """,
+            (change, purchase_id, student_id, change),
+        ).rowcount
+        if changed == 1:
+            con.execute(
+                "INSERT INTO admin_actions (admin_id, action, user_id, purchase_id, minutes_change, reason, "
+                "created_at, updated_at) VALUES (?, 'adjust_minutes', ?, ?, ?, ?, ?, ?)",
+                (g.user["id"], student_id, purchase_id, change, reason, now, now),
+            )
+    if changed != 1:
+        purchase = admin_purchase(student_id, purchase_id)
+        return show(PURCHASE_CHANGED_ERROR, typed, 400)
+
+    flash(f"{'Added' if change > 0 else 'Removed'} {minutes_label(minutes)}.")
+    return redirect(url_for("admin_student_page", student_id=student_id))
+
+
+@app.route("/admin/students/<int:student_id>/purchases/<int:purchase_id>/<action>", methods=["GET", "POST"])
+@role_required("admin")
+def admin_purchase_action(student_id, purchase_id, action):
+    if action not in PURCHASE_ACTIONS:
+        abort(404)
+    student = admin_student(student_id)
+    purchase = admin_purchase(student_id, purchase_id) if student else None
+    if purchase is None:
+        abort(404)
+
+    def allowed_now():
+        # Revoke: active, with no session on it that has not ended (decision 4). Restore: revoked (decision 5).
+        if action == "revoke":
+            return purchase["status"] == "active" and purchase["upcoming_count"] == 0
+        return purchase["status"] == "revoked"
+
+    def blocking_sessions():
+        return db.query(
+            """
+            SELECT sessions.id, sessions.start_at, sessions.minutes,
+                   tutors.first_name AS tutor_first, tutors.last_name AS tutor_last
+            FROM sessions
+            JOIN users AS tutors ON tutors.id = sessions.tutor_id
+            WHERE sessions.purchase_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
+            ORDER BY sessions.start_at, sessions.id
+            """,
+            (purchase_id, utc_now().strftime(UTC_FORMAT)),
+        )
+
+    def show(error=None, typed="", status=200):
+        allowed = allowed_now()
+        blocked = action == "revoke" and purchase["status"] == "active" and purchase["upcoming_count"] > 0
+        if not allowed and error is None:
+            error = REVOKE_BLOCKED_ERROR if blocked else PURCHASE_ACTION_NOT_ALLOWED_ERROR
+        return render_template(
+            "admin_purchase_action.html", student=student, purchase=purchase, action=action,
+            details=PURCHASE_ACTIONS[action], allowed=allowed, error=error, typed=typed,
+            max_length=MAX_ADMIN_REASON_LENGTH, sessions=blocking_sessions() if blocked else [],
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if not allowed_now():
+        return show(status=400)
+
+    typed = request.form.get("reason", "")
+    reason, error = clean_admin_reason(typed)
+    if error:
+        return show(error, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+
+    now = utc_now().strftime(UTC_FORMAT)
+    if action == "revoke":
+        sql = (
+            "UPDATE purchases SET status = 'revoked' WHERE id = ? AND student_id = ? AND status = 'active' "
+            "AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.purchase_id = purchases.id "
+            "AND sessions.status = 'upcoming' AND sessions.end_at > ?)"
+        )
+        params = (purchase_id, student_id, now)
+    else:
+        sql = "UPDATE purchases SET status = 'active' WHERE id = ? AND student_id = ? AND status = 'revoked'"
+        params = (purchase_id, student_id)
+    with db.transaction() as con:
+        changed = con.execute(sql, params).rowcount
+        if changed == 1:
+            con.execute(
+                "INSERT INTO admin_actions (admin_id, action, user_id, purchase_id, reason, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (g.user["id"], PURCHASE_ACTIONS[action]["code"], student_id, purchase_id, reason, now, now),
+            )
+    if changed != 1:
+        purchase = admin_purchase(student_id, purchase_id)
+        return show(status=400)
+
+    flash(f"{purchase['package_name']}: {PURCHASE_ACTIONS[action]['done']}")
+    return redirect(url_for("admin_student_page", student_id=student_id))
