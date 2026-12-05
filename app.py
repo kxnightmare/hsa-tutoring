@@ -3741,4 +3741,312 @@ def admin_home():
         has_more=has_more,
         shown_limit=ADMIN_STUDENTS_SHOWN,
         max_search_length=MAX_SEARCH_LENGTH,
+        # Step 2: the newest admin changes, and how many tutors are waiting for approval.
+        recent_actions=recent_admin_actions(),
+        pending_tutors=db.query(
+            "SELECT count(*) AS n FROM tutor_profiles JOIN users ON users.id = tutor_profiles.user_id "
+            "WHERE tutor_profiles.approval_status = 'pending' AND users.status <> 'deactivated'",
+            one=True,
+        )["n"],
     )
+
+
+# ============================================================
+# Admin: tutors (milestone 8, step 2, Budom's decisions)
+#   /admin/tutors                          every tutor, grouped by where they stand
+#   /admin/tutors/<tutor_id>/<action>      GET shows a confirm page with a reason box, POST makes the change
+# Actions: approve, reject, hide, show, deactivate, reactivate.
+# Every change is saved in one transaction with its admin_actions record (schema.sql), so a change never happens
+# without its record, and a record is never written for a change that did not happen.
+# ============================================================
+
+# Budom's decision 4: a reason is required for every action, at most this long. schema.sql has the same number.
+MAX_ADMIN_REASON_LENGTH = 500
+
+ADMIN_REASON_EMPTY_ERROR = "Write a short reason first."
+ADMIN_REASON_TOO_LONG_ERROR = f"A reason can be at most {MAX_ADMIN_REASON_LENGTH} characters."
+ADMIN_REASON_BAD_CHARACTER_ERROR = "Write the reason as one line of plain text."
+ADMIN_ACTION_NOT_ALLOWED_ERROR = "This can't be done to this tutor right now. Go back to the tutor list to see where they stand."
+ADMIN_DEACTIVATE_BLOCKED_ERROR = (
+    "This tutor has sessions that have not ended yet. Cancel them first, or wait until they end."
+)
+
+# Each action: the button and heading label, the admin_actions code it is saved as, the message shown after it
+# worked, and one sentence on the confirm page explaining what it does.
+TUTOR_ACTIONS = {
+    "approve": {
+        "label": "Approve", "code": "approve_tutor", "done": "Approved. The tutor now shows in search.",
+        # Budom's decision 2: approving also shows the tutor in search.
+        "explain": "The tutor becomes approved and shows in search right away. Hide stays available.",
+    },
+    "reject": {
+        "label": "Reject", "code": "reject_tutor", "done": "Rejected.",
+        "explain": "The application is turned down. It can still be approved later.",
+    },
+    "hide": {
+        "label": "Hide", "code": "hide_tutor", "done": "Hidden from search.",
+        "explain": "The tutor stops showing in search and cannot be booked. Sessions already booked stay booked.",
+    },
+    "show": {
+        "label": "Show", "code": "show_tutor", "done": "Shown in search again.",
+        "explain": "The tutor shows in search again and can be booked.",
+    },
+    "deactivate": {
+        "label": "Deactivate", "code": "deactivate_tutor", "done": "Deactivated. The tutor can no longer log in.",
+        "explain": "The tutor is logged out on their next click, cannot log in, and does not show in search.",
+    },
+    "reactivate": {
+        "label": "Reactivate", "code": "reactivate_tutor", "done": "Reactivated. The tutor can log in again.",
+        "explain": "The tutor can log in again. Their approval and search setting are unchanged.",
+    },
+}
+
+# The groups on /admin/tutors, in the order they are shown, with their headings.
+TUTOR_GROUPS = [
+    ("pending", "Waiting for approval"),
+    ("public", "Shown in search"),
+    ("hidden", "Hidden from search"),
+    ("rejected", "Rejected"),
+    ("no_profile", "No tutor profile yet"),
+    ("deactivated", "Deactivated"),
+]
+
+# Every tutor account, with the profile columns the admin pages need (LEFT JOIN: a tutor may have no profile yet,
+# and then the profile columns come back empty). upcoming_count counts sessions that have not ended yet, which
+# block deactivating (Budom's decision 1). The ? is the current time. {where} is one fixed condition from Python.
+ADMIN_TUTOR_SQL = """
+    SELECT users.id, users.first_name, users.last_name, users.email, users.status,
+           tutor_profiles.user_id IS NOT NULL AS has_profile, tutor_profiles.display_name,
+           tutor_profiles.approval_status, tutor_profiles.searchable,
+           (SELECT count(*) FROM sessions
+            WHERE sessions.tutor_id = users.id AND sessions.status = 'upcoming' AND sessions.end_at > ?) AS upcoming_count
+    FROM users
+    LEFT JOIN tutor_profiles ON tutor_profiles.user_id = users.id
+    WHERE {where}
+"""
+
+
+def tutor_group(tutor):
+    """Which group of /admin/tutors this tutor belongs to (one of the codes in TUTOR_GROUPS)."""
+    # A deactivated account goes in its own group whatever its profile says, since it cannot be used at all.
+    if tutor["status"] == "deactivated":
+        return "deactivated"
+    if not tutor["has_profile"]:
+        return "no_profile"
+    if tutor["approval_status"] != "approved":
+        # 'pending' or 'rejected', which are also group codes.
+        return tutor["approval_status"]
+    return "public" if tutor["searchable"] else "hidden"
+
+
+def tutor_action_allowed(tutor, action):
+    """True when this action makes sense for this tutor right now (Budom's decisions 1 to 3).
+
+    The same rules are repeated inside each UPDATE in admin_tutor_action, so a page left open too long, a double
+    click, or a second admin at the same moment can never make a change these rules forbid.
+
+    On a deactivated tutor, actions that take something away (reject, hide) still work, so an admin can tidy up
+    the account. Actions that give something (approve, show) wait until the tutor is reactivated.
+    """
+    deactivated = tutor["status"] == "deactivated"
+    approved = tutor["has_profile"] and tutor["approval_status"] == "approved"
+    if action == "approve":
+        # Pending or rejected (decision 3: a rejection can be undone). A deactivated tutor is reactivated first.
+        return bool(tutor["has_profile"]) and tutor["approval_status"] in ("pending", "rejected") and not deactivated
+    if action == "reject":
+        # Only a waiting application. An approved tutor is hidden or deactivated instead (decision 3).
+        return bool(tutor["has_profile"]) and tutor["approval_status"] == "pending"
+    if action == "hide":
+        return bool(approved) and bool(tutor["searchable"])
+    if action == "show":
+        return bool(approved) and not tutor["searchable"] and not deactivated
+    if action == "deactivate":
+        # Decision 1: refused while any session has not ended yet.
+        return not deactivated and tutor["upcoming_count"] == 0
+    if action == "reactivate":
+        return deactivated
+    return False
+
+
+def tutor_actions_for(tutor):
+    """The actions offered as buttons for this tutor on /admin/tutors, in a fixed order.
+
+    Deactivate is offered even while sessions block it, so the confirm page can explain why it cannot be done yet.
+    """
+    offered = [action for action in TUTOR_ACTIONS if action != "deactivate" and tutor_action_allowed(tutor, action)]
+    if tutor["status"] != "deactivated":
+        offered.append("deactivate")
+    return offered
+
+
+def admin_tutor(tutor_id):
+    """One tutor account with the admin columns, or None if no tutor has this id."""
+    return db.query(
+        ADMIN_TUTOR_SQL.format(where="users.id = ? AND users.role = 'tutor'"),
+        (utc_now().strftime(UTC_FORMAT), tutor_id),
+        one=True,
+    )
+
+
+def clean_admin_reason(text):
+    """Check a typed reason. Returns (reason, None) when it is fine, or (None, error message) when it is not."""
+    # strip() removes spaces and line breaks at either end, which the database also requires.
+    reason = text.strip()
+    if not reason:
+        return None, ADMIN_REASON_EMPTY_ERROR
+    if len(reason) > MAX_ADMIN_REASON_LENGTH:
+        return None, ADMIN_REASON_TOO_LONG_ERROR
+    # Tabs, line breaks, null bytes and other control characters (codes below 32) never belong in a one-line
+    # reason. The database refuses most of them too.
+    if any(ord(character) < 32 for character in reason):
+        return None, ADMIN_REASON_BAD_CHARACTER_ERROR
+    return reason, None
+
+
+@app.route("/admin/tutors")
+@role_required("admin")
+def admin_tutors():
+    rows = db.query(
+        ADMIN_TUTOR_SQL.format(where="users.role = 'tutor'")
+        + " ORDER BY users.last_name, users.first_name, users.id",
+        (utc_now().strftime(UTC_FORMAT),),
+    )
+    # One list per group, each tutor carrying the group, the buttons to show, and the status label.
+    groups = {code: [] for code, _ in TUTOR_GROUPS}
+    for row in rows:
+        tutor = dict(row, status_label=ACCOUNT_STATUS_LABELS.get(row["status"], row["status"]))
+        tutor["actions"] = tutor_actions_for(row)
+        groups[tutor_group(row)].append(tutor)
+    return render_template("admin_tutors.html", groups=groups, group_order=TUTOR_GROUPS, actions=TUTOR_ACTIONS)
+
+
+@app.route("/admin/tutors/<int:tutor_id>/<action>", methods=["GET", "POST"])
+@role_required("admin")
+def admin_tutor_action(tutor_id, action):
+    # An unknown action, a number too big to be an id, and an account that is not a tutor all get the same 404.
+    if action not in TUTOR_ACTIONS or tutor_id > SQLITE_MAX_INTEGER:
+        abort(404)
+    tutor = admin_tutor(tutor_id)
+    if tutor is None:
+        abort(404)
+
+    # The sessions that block deactivating, so the confirm page can list them with a link to each one.
+    def blocking_sessions():
+        return db.query(
+            """
+            SELECT sessions.id, sessions.student_id, sessions.start_at, sessions.minutes,
+                   students.first_name AS student_first, students.last_name AS student_last
+            FROM sessions
+            JOIN users AS students ON students.id = sessions.student_id
+            WHERE sessions.tutor_id = ? AND sessions.status = 'upcoming' AND sessions.end_at > ?
+            ORDER BY sessions.start_at, sessions.id
+            """,
+            (tutor_id, utc_now().strftime(UTC_FORMAT)),
+        )
+
+    def show(error=None, typed="", status=200):
+        allowed = tutor_action_allowed(tutor, action)
+        blocked = action == "deactivate" and tutor["status"] != "deactivated" and tutor["upcoming_count"] > 0
+        if not allowed and error is None:
+            error = ADMIN_DEACTIVATE_BLOCKED_ERROR if blocked else ADMIN_ACTION_NOT_ALLOWED_ERROR
+        return render_template(
+            "admin_tutor_action.html", tutor=tutor, action=action, details=TUTOR_ACTIONS[action],
+            allowed=allowed, error=error, typed=typed, max_length=MAX_ADMIN_REASON_LENGTH,
+            sessions=blocking_sessions() if blocked else [],
+        ), status
+
+    if request.method == "GET":
+        return show()
+
+    if not tutor_action_allowed(tutor, action):
+        # Checked again on submit: the tutor may have changed since the page loaded.
+        return show(status=400)
+
+    typed = request.form.get("reason", "")
+    reason, error = clean_admin_reason(typed)
+    if error:
+        # The typed text goes back in the box (cut to the limit), so it does not have to be written again.
+        return show(error, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+
+    now = utc_now().strftime(UTC_FORMAT)
+    # Each UPDATE repeats the rules of tutor_action_allowed, so only a change that is still allowed happens.
+    # The ? values come in the order of each statement's ? marks.
+    not_deactivated = "(SELECT status FROM users WHERE id = tutor_profiles.user_id) <> 'deactivated'"
+    updates = {
+        "approve": (
+            "UPDATE tutor_profiles SET approval_status = 'approved', approved_at = ?, searchable = 1 "
+            f"WHERE user_id = ? AND approval_status IN ('pending', 'rejected') AND {not_deactivated}",
+            (now, tutor_id),
+        ),
+        "reject": (
+            "UPDATE tutor_profiles SET approval_status = 'rejected' WHERE user_id = ? AND approval_status = 'pending'",
+            (tutor_id,),
+        ),
+        "hide": (
+            "UPDATE tutor_profiles SET searchable = 0 WHERE user_id = ? AND approval_status = 'approved' AND searchable = 1",
+            (tutor_id,),
+        ),
+        "show": (
+            "UPDATE tutor_profiles SET searchable = 1 "
+            f"WHERE user_id = ? AND approval_status = 'approved' AND searchable = 0 AND {not_deactivated}",
+            (tutor_id,),
+        ),
+        "deactivate": (
+            "UPDATE users SET status = 'deactivated' "
+            "WHERE id = ? AND role = 'tutor' AND status <> 'deactivated' AND NOT EXISTS ("
+            "SELECT 1 FROM sessions WHERE tutor_id = users.id AND status = 'upcoming' AND end_at > ?)",
+            (tutor_id, now),
+        ),
+        "reactivate": (
+            "UPDATE users SET status = 'active' WHERE id = ? AND role = 'tutor' AND status = 'deactivated'",
+            (tutor_id,),
+        ),
+    }
+    sql, params = updates[action]
+    with db.transaction() as con:
+        changed = con.execute(sql, params).rowcount
+        # The record is written only when the change really happened. Same transaction: both or neither.
+        if changed == 1:
+            con.execute(
+                "INSERT INTO admin_actions (admin_id, action, user_id, reason, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (g.user["id"], TUTOR_ACTIONS[action]["code"], tutor_id, reason, now, now),
+            )
+    if changed != 1:
+        # Someone else changed this tutor first (or a session was booked meanwhile). Reload and explain.
+        tutor = admin_tutor(tutor_id)
+        return show(status=400)
+
+    flash(f"{tutor['first_name']} {tutor['last_name']}: {TUTOR_ACTIONS[action]['done']}")
+    return redirect(url_for("admin_tutors"))
+
+
+# ============================================================
+# Recent admin actions (milestone 8, Budom's decision 5): the newest records, shown on /admin.
+# ============================================================
+
+# How many records the admin home shows.
+RECENT_ADMIN_ACTIONS_SHOWN = 20
+
+# Each admin_actions code in words, for the list.
+ADMIN_ACTION_WORDS = {
+    "approve_tutor": "approved tutor", "reject_tutor": "rejected tutor", "hide_tutor": "hid tutor",
+    "show_tutor": "showed tutor", "deactivate_tutor": "deactivated tutor", "reactivate_tutor": "reactivated tutor",
+}
+
+
+def recent_admin_actions():
+    """The newest RECENT_ADMIN_ACTIONS_SHOWN records, newest first, with both people's names."""
+    rows = db.query(
+        f"""
+        SELECT admin_actions.action, admin_actions.reason, admin_actions.created_at,
+               admins.first_name AS admin_first, admins.last_name AS admin_last,
+               targets.first_name AS target_first, targets.last_name AS target_last
+        FROM admin_actions
+        JOIN users AS admins ON admins.id = admin_actions.admin_id
+        JOIN users AS targets ON targets.id = admin_actions.user_id
+        ORDER BY admin_actions.id DESC
+        LIMIT {RECENT_ADMIN_ACTIONS_SHOWN}
+        """
+    )
+    return [dict(row, words=ADMIN_ACTION_WORDS.get(row["action"], row["action"])) for row in rows]

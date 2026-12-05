@@ -1,0 +1,39 @@
+{#
+  admin_tutors.html: every tutor account, grouped by where they stand (milestone 8, step 2, Budom's decisions).
+  Receives: groups (group code to a list of tutors: id, first_name, last_name, email, status, status_label,
+            display_name, upcoming_count, actions), group_order (code and heading, in order), and actions
+            (TUTOR_ACTIONS from app.py, for the button labels).
+  Each button is a plain link to a confirm page. Nothing changes until the confirm page's form is sent (POST).
+#}
+{% extends "layout.html" %}
+
+{% block title %}Tutors | Admin | HSA Tutoring{% endblock %}
+
+{% block main %}
+    <h1>Tutors</h1>
+    <p class="muted"><a href="{{ url_for('admin_home') }}">Back to admin</a></p>
+
+    {% for code, heading in group_order %}
+        <h2>{{ heading }} ({{ groups[code] | length }})</h2>
+        {% if groups[code] %}
+            <ul class="session-list" id="tutors-{{ code }}">
+                {% for tutor in groups[code] %}
+                    <li>
+                        <strong>{{ tutor.first_name }} {{ tutor.last_name }}</strong>
+                        {# The public name, when the tutor chose one, so the admin can match it to the directory. #}
+                        {% if tutor.display_name %}<span class="muted">· shown as {{ tutor.display_name }}</span>{% endif %}
+                        <span class="muted">· {{ tutor.email }}</span>
+                        {# An inactive tutor (on a break) is not in search even when "shown", so the label explains. #}
+                        {% if tutor.status == "inactive" %}<span class="muted">· Inactive (on a break, not in search)</span>{% endif %}
+                        {% if tutor.upcoming_count %}<span class="muted">· {{ tutor.upcoming_count }} session{{ "s" if tutor.upcoming_count != 1 }} not ended yet</span>{% endif %}
+                        {% for action in tutor.actions %}
+                            <a class="child-action" href="{{ url_for('admin_tutor_action', tutor_id=tutor.id, action=action) }}">{{ actions[action].label }}</a>
+                        {% endfor %}
+                    </li>
+                {% endfor %}
+            </ul>
+        {% else %}
+            <p class="muted">None.</p>
+        {% endif %}
+    {% endfor %}
+{% endblock %}

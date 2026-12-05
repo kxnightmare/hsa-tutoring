@@ -21,6 +21,7 @@ PRAGMA foreign_keys = ON;
 -- Order matters: a table that points to another table is dropped first (tutor_profiles points to users).
 -- Dropping a table also drops its triggers.
 -- This list runs in the reverse order of the tables below: the tables that point to others go first.
+DROP TABLE IF EXISTS admin_actions;
 DROP TABLE IF EXISTS conversation_reads;
 DROP TABLE IF EXISTS messages;
 DROP TABLE IF EXISTS conversations;
@@ -1815,4 +1816,73 @@ FOR EACH ROW WHEN NEW.updated_at = OLD.updated_at
 BEGIN
     UPDATE conversation_reads SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
     WHERE conversation_id = NEW.conversation_id AND user_id = NEW.user_id;
+END;
+
+
+-- ============================================================
+-- admin_actions: a permanent record of what admins changed (milestone 8, Budom's decisions).
+-- Every admin change is saved together with one row here, in the same transaction, so a change can never happen
+-- without its record. A row is never edited or deleted, so HSA can always answer "who did this, when, and why".
+-- ============================================================
+CREATE TABLE admin_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+    -- The admin who made the change (must be an admin account, trigger below).
+    admin_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- What was done. Only these exact codes are allowed; app.py turns each into words for the page.
+    action TEXT NOT NULL CHECK (action IN (
+        'approve_tutor', 'reject_tutor', 'hide_tutor', 'show_tutor', 'deactivate_tutor', 'reactivate_tutor'
+    )),
+
+    -- The account the change was about.
+    user_id INTEGER NOT NULL REFERENCES users(id),
+
+    -- Why (Budom's decision: required for every action). One line of text:
+    --   no spaces at the start or end     app.py trims them first, so this is only a safety net
+    --   length between 1 and 500          not empty, and short enough to read in a list
+    --   no hidden null byte, no tabs or line breaks
+    reason TEXT NOT NULL CHECK (
+        reason = trim(reason) AND length(reason) BETWEEN 1 AND 500 AND instr(reason, char(0)) = 0
+        AND NOT (reason GLOB '*[' || char(9, 10, 13) || ']*')
+    ),
+
+    -- created_at is when the change was made. updated_at exists because every table has one, and always equals
+    -- created_at, since a record never changes.
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        created_at IS strftime('%Y-%m-%dT%H:%M:%SZ', created_at)
+    ),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) CHECK (
+        updated_at IS strftime('%Y-%m-%dT%H:%M:%SZ', updated_at)
+    )
+);
+
+-- Only an admin account can appear as the one who made a change.
+CREATE TRIGGER admin_actions_by_admins_only
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN (SELECT role FROM users WHERE id = NEW.admin_id) IS NOT 'admin'
+BEGIN
+    SELECT RAISE(ABORT, 'Only an admin account can make an admin action.');
+END;
+
+-- A tutor action must be about a tutor account, so the record can never point at the wrong kind of person.
+CREATE TRIGGER admin_actions_tutor_actions_need_a_tutor
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN NEW.action LIKE '%\_tutor' ESCAPE '\'
+    AND (SELECT role FROM users WHERE id = NEW.user_id) IS NOT 'tutor'
+BEGIN
+    SELECT RAISE(ABORT, 'A tutor action must be about a tutor account.');
+END;
+
+-- A record is final: no edits of any column.
+CREATE TRIGGER admin_actions_never_edited
+BEFORE UPDATE ON admin_actions
+BEGIN
+    SELECT RAISE(ABORT, 'Admin actions cannot be edited.');
+END;
+
+CREATE TRIGGER admin_actions_no_delete
+BEFORE DELETE ON admin_actions
+BEGIN
+    SELECT RAISE(ABORT, 'Admin actions are never deleted.');
 END;

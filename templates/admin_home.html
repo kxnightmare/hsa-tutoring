@@ -12,6 +12,12 @@
 {% block main %}
     <h1>Admin</h1>
 
+    {# Links to the other admin pages. The waiting count tells HSA at a glance whether applications need a look. #}
+    <p>
+        <a class="child-action" href="{{ url_for('admin_tutors') }}">Tutors</a>
+        {% if pending_tutors %}<span class="muted">· {{ pending_tutors }} waiting for approval</span>{% endif %}
+    </p>
+
     <h2>Students</h2>
 
     {#
@@ -49,5 +55,22 @@
         <p class="muted">No students match that search.</p>
     {% else %}
         <p class="muted">No student accounts yet.</p>
+    {% endif %}
+
+    {# Budom's decision 5 (step 2): the newest admin changes, so the record is actually seen. Newest first. #}
+    <h2>Recent admin actions</h2>
+    {% if recent_actions %}
+        <ul class="session-list" id="recent-actions">
+            {% for item in recent_actions %}
+                <li>
+                    <span class="muted">{{ item.created_at | boston_time }} ·</span>
+                    {{ item.admin_first }} {{ item.admin_last }} {{ item.words }}
+                    <strong>{{ item.target_first }} {{ item.target_last }}</strong>
+                    <span class="muted">· {{ item.reason }}</span>
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">No admin actions yet.</p>
     {% endif %}
 {% endblock %}
