@@ -65,6 +65,25 @@
         <p class="muted">No packages yet.</p>
     {% endif %}
 
+    {# Step 4: ended sessions that were not cancelled, newest first, each with the fixes it allows. #}
+    <h2>Past sessions</h2>
+    {% if past_sessions %}
+        <ul class="session-list" id="past-sessions">
+            {% for item in past_sessions %}
+                <li>
+                    {{ item.start_at | boston_time }} · {{ item.minutes | minutes_label }} with {{ item.tutor_first }} {{ item.tutor_last }}
+                    · <strong>{{ past_labels.get(item.status, item.status) }}</strong>
+                    {% if item.has_no_show %}<span class="muted">· tutor no-show, hours given back</span>{% endif %}
+                    {% for outcome in item.outcomes %}
+                        <a class="child-action" href="{{ url_for('admin_session_action', session_id=item.id, outcome=outcome) }}">{{ session_outcomes[outcome].label }}</a>
+                    {% endfor %}
+                </li>
+            {% endfor %}
+        </ul>
+    {% else %}
+        <p class="muted">No past sessions.</p>
+    {% endif %}
+
     {# Every admin change about this student, newest first, so the reason for any number above can be found. #}
     <h2>Admin history</h2>
     {% if history %}

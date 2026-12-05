@@ -59,6 +59,29 @@
         <p class="muted">No student accounts yet.</p>
     {% endif %}
 
+    {# Step 4, decision 4: ended sessions nobody has marked, oldest first, so none stays "Ended" forever. #}
+    <h2>Sessions to mark</h2>
+    {% if to_mark %}
+        <ul class="session-list" id="to-mark">
+            {% for item in to_mark %}
+                <li>
+                    {{ item.start_at | boston_time }} · {{ item.minutes | minutes_label }} ·
+                    <strong>{{ item.student_first }} {{ item.student_last }}</strong> with {{ item.tutor_first }} {{ item.tutor_last }}
+                    {# Inside the tutor's own 7 days, the tutor may still mark it, so it is labelled. #}
+                    {% if item.tutor_can_mark %}<span class="muted">· tutor can still mark it</span>{% endif %}
+                    {% for outcome in item.outcomes %}
+                        <a class="child-action" href="{{ url_for('admin_session_action', session_id=item.id, outcome=outcome) }}">{{ session_outcomes[outcome].label }}</a>
+                    {% endfor %}
+                </li>
+            {% endfor %}
+        </ul>
+        {% if to_mark | length >= to_mark_limit %}
+            <p class="muted">Showing the oldest {{ to_mark_limit }}.</p>
+        {% endif %}
+    {% else %}
+        <p class="muted">Every ended session is marked.</p>
+    {% endif %}
+
     {# Budom's decision 5 (step 2): the newest admin changes, so the record is actually seen. Newest first. #}
     <h2>Recent admin actions</h2>
     {% if recent_actions %}

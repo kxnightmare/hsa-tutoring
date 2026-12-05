@@ -1832,9 +1832,11 @@ CREATE TABLE admin_actions (
 
     -- What was done. Only these exact codes are allowed; app.py turns each into words for the page.
     -- Step 2: the six tutor actions. Step 3: the four purchase actions (packages and hours).
+    -- Step 4: the five session actions (marking, correcting a mark, and a tutor no-show).
     action TEXT NOT NULL CHECK (action IN (
         'approve_tutor', 'reject_tutor', 'hide_tutor', 'show_tutor', 'deactivate_tutor', 'reactivate_tutor',
-        'add_purchase', 'adjust_minutes', 'revoke_purchase', 'restore_purchase'
+        'add_purchase', 'adjust_minutes', 'revoke_purchase', 'restore_purchase',
+        'mark_completed', 'mark_missed', 'change_to_completed', 'change_to_missed', 'tutor_no_show'
     )),
 
     -- The account the change was about. For a purchase action, the student who owns the purchase.
@@ -1842,6 +1844,10 @@ CREATE TABLE admin_actions (
 
     -- The purchase a purchase action was about (step 3). Empty for tutor actions. Trigger below.
     purchase_id INTEGER REFERENCES purchases(id),
+
+    -- The session a session action was about (step 4). An adjust_minutes record names one too when it is the
+    -- hours given back for a tutor no-show, so the refund can always be traced to its session. Trigger below.
+    session_id INTEGER REFERENCES sessions(id),
 
     -- How many minutes an adjust_minutes action added (positive) or took away (negative). Never 0, since a
     -- change of nothing is not a change. Empty for every other action. Trigger below.
@@ -1894,6 +1900,32 @@ FOR EACH ROW WHEN
         AND NEW.purchase_id IS NOT NULL)
 BEGIN
     SELECT RAISE(ABORT, 'A purchase action must name a purchase of that student, and only purchase actions can.');
+END;
+
+-- A session action must name a session of the student in user_id. An hours change may name one (a no-show refund),
+-- and then the session must have been paid with that same purchase. No other action names a session.
+CREATE TRIGGER admin_actions_session_matches
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN
+    (NEW.action IN ('mark_completed', 'mark_missed', 'change_to_completed', 'change_to_missed', 'tutor_no_show')
+     AND (SELECT student_id FROM sessions WHERE id = NEW.session_id) IS NOT NEW.user_id)
+    OR (NEW.action = 'adjust_minutes' AND NEW.session_id IS NOT NULL
+        AND (SELECT purchase_id FROM sessions WHERE id = NEW.session_id) IS NOT NEW.purchase_id)
+    OR (NEW.action NOT IN ('mark_completed', 'mark_missed', 'change_to_completed', 'change_to_missed',
+                           'tutor_no_show', 'adjust_minutes')
+        AND NEW.session_id IS NOT NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'A session action must name a session of that student, and only session actions can.');
+END;
+
+-- A tutor no-show gives the session's hours back, so it can be recorded only once per session. A second one
+-- would give the same hours back twice.
+CREATE TRIGGER admin_actions_one_no_show_per_session
+BEFORE INSERT ON admin_actions
+FOR EACH ROW WHEN NEW.action = 'tutor_no_show'
+    AND EXISTS (SELECT 1 FROM admin_actions WHERE action = 'tutor_no_show' AND session_id = NEW.session_id)
+BEGIN
+    SELECT RAISE(ABORT, 'A tutor no-show was already recorded for this session.');
 END;
 
 -- Only an hours change carries an amount, and it always does.

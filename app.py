@@ -3749,6 +3749,10 @@ def admin_home():
         max_search_length=MAX_SEARCH_LENGTH,
         # Step 2: the newest admin changes, and how many tutors are waiting for approval.
         recent_actions=recent_admin_actions(),
+        # Step 4: ended sessions nobody has marked yet, oldest first.
+        to_mark=sessions_to_mark(),
+        to_mark_limit=SESSIONS_TO_MARK_SHOWN,
+        session_outcomes=SESSION_OUTCOMES,
         pending_tutors=db.query(
             "SELECT count(*) AS n FROM tutor_profiles JOIN users ON users.id = tutor_profiles.user_id "
             "WHERE tutor_profiles.approval_status = 'pending' AND users.status <> 'deactivated'",
@@ -4059,6 +4063,11 @@ def admin_action_words(row):
         return f"revoked {package} for"
     if code == "restore_purchase":
         return f"restored {package} for"
+    # Session actions (step 4) name the session by its Boston start time and the tutor's full name.
+    if code in SESSION_ACTION_WORDS:
+        when = boston_time(row["session_start"])
+        tutor = f"{row['session_tutor_first']} {row['session_tutor_last']}"
+        return SESSION_ACTION_WORDS[code].format(when=when, tutor=tutor)
     # A code added to schema.sql later shows as itself until words are written for it.
     return code
 
@@ -4073,12 +4082,16 @@ def admin_action_rows(where="1 = 1", params=(), limit=RECENT_ADMIN_ACTIONS_SHOWN
         SELECT admin_actions.action, admin_actions.reason, admin_actions.created_at, admin_actions.minutes_change,
                admins.first_name AS admin_first, admins.last_name AS admin_last,
                targets.first_name AS target_first, targets.last_name AS target_last,
-               packages.name AS package_name
+               packages.name AS package_name,
+               acted_sessions.start_at AS session_start,
+               session_tutors.first_name AS session_tutor_first, session_tutors.last_name AS session_tutor_last
         FROM admin_actions
         JOIN users AS admins ON admins.id = admin_actions.admin_id
         JOIN users AS targets ON targets.id = admin_actions.user_id
         LEFT JOIN purchases ON purchases.id = admin_actions.purchase_id
         LEFT JOIN packages ON packages.id = purchases.package_id
+        LEFT JOIN sessions AS acted_sessions ON acted_sessions.id = admin_actions.session_id
+        LEFT JOIN users AS session_tutors ON session_tutors.id = acted_sessions.tutor_id
         WHERE {where}
         ORDER BY admin_actions.id DESC
         LIMIT {int(limit)}
@@ -4260,6 +4273,10 @@ def admin_student_page(student_id):
         student=dict(student, status_label=ACCOUNT_STATUS_LABELS.get(student["status"], student["status"])),
         parents=parents,
         purchases=purchases,
+        # Step 4: ended sessions that were not cancelled, newest first, with their fix buttons.
+        past_sessions=admin_past_sessions(student_id),
+        past_labels=PAST_LABELS,
+        session_outcomes=SESSION_OUTCOMES,
         # Every admin change about this student, newest first.
         history=admin_action_rows("admin_actions.user_id = ?", (student_id,), limit=100),
     )
@@ -4512,3 +4529,224 @@ def admin_purchase_action(student_id, purchase_id, action):
 
     flash(f"{purchase['package_name']}: {PURCHASE_ACTIONS[action]['done']}")
     return redirect(url_for("admin_student_page", student_id=student_id))
+
+
+# ============================================================
+# Admin: session fixes (milestone 8, step 4, Budom's decisions)
+#   /admin/sessions/<session_id>/<outcome>    GET shows a confirm page with a reason box, POST makes the change
+# Outcomes:
+#   completed, missed   mark an ended, unmarked session (no 7-day limit, unlike tutors), or switch an existing mark
+#   no-show             the tutor did not come: mark it Missed AND give the session's minutes back to its package
+# A marked session never goes back to unmarked (decision 2), and a session that has not ended cannot be marked.
+# Correcting a mark never changes hours by itself; the confirm page says so (decision 3).
+# ============================================================
+
+class UndoAdminChange(Exception):
+    """Raised inside db.transaction() when one part of an admin change did not happen. db.transaction() then undoes
+    every write already made in the block, so a change is saved completely or not at all."""
+
+
+# Each outcome: the button label, the session status it sets, the done message, and what the confirm page says.
+SESSION_OUTCOMES = {
+    "completed": {
+        "label": "Completed", "status": "completed", "done": "Marked Completed.",
+        "explain": "The session counts as having happened. The hours stay used.",
+    },
+    "missed": {
+        "label": "Missed", "status": "missed", "done": "Marked Missed.",
+        "explain": "The session counts as missed by the family. The hours stay used.",
+    },
+    "no-show": {
+        "label": "Tutor no-show", "status": "missed", "done": "Recorded as a tutor no-show. The hours went back to the package.",
+        "explain": "The tutor did not come. The session is marked Missed and its hours go back to the package.",
+    },
+}
+
+# What each session record says in the admin lists. {when} is the Boston start time, {tutor} the tutor's name.
+SESSION_ACTION_WORDS = {
+    "mark_completed": "marked the {when} session with {tutor} as Completed, for",
+    "mark_missed": "marked the {when} session with {tutor} as Missed, for",
+    "change_to_completed": "changed the {when} session with {tutor} to Completed, for",
+    "change_to_missed": "changed the {when} session with {tutor} to Missed, for",
+    "tutor_no_show": "recorded a tutor no-show for the {when} session with {tutor}, for",
+}
+
+# The admin home lists at most this many unmarked sessions, oldest first.
+SESSIONS_TO_MARK_SHOWN = 50
+
+# The student page lists at most this many past sessions, newest first.
+ADMIN_PAST_SESSIONS_SHOWN = 50
+
+SESSION_NOT_ENDED_ERROR = "This session has not ended yet, so it cannot be marked."
+SESSION_ACTION_NOT_ALLOWED_ERROR = "This can't be done to this session right now. Go back to see where it stands."
+NO_SHOW_ALREADY_ERROR = "A tutor no-show was already recorded for this session, so its hours were already given back."
+NO_SHOW_REVOKED_ERROR = "This session's package is revoked. Restore it first, so the hours have somewhere to go."
+SESSION_CHANGED_ERROR = "This session changed since the page loaded. Check where it stands and try again."
+
+# Every column the admin session pages need. has_no_show is 1 when a tutor no-show was already recorded.
+# {where} is one fixed condition from Python.
+ADMIN_SESSION_SQL = """
+    SELECT sessions.id, sessions.student_id, sessions.tutor_id, sessions.purchase_id, sessions.start_at,
+           sessions.end_at, sessions.minutes, sessions.status,
+           students.first_name AS student_first, students.last_name AS student_last,
+           tutors.first_name AS tutor_first, tutors.last_name AS tutor_last,
+           packages.name AS package_name, purchases.status AS purchase_status,
+           EXISTS (SELECT 1 FROM admin_actions
+                   WHERE admin_actions.action = 'tutor_no_show' AND admin_actions.session_id = sessions.id) AS has_no_show
+    FROM sessions
+    JOIN users AS students ON students.id = sessions.student_id
+    JOIN users AS tutors ON tutors.id = sessions.tutor_id
+    JOIN purchases ON purchases.id = sessions.purchase_id
+    JOIN packages ON packages.id = purchases.package_id
+    WHERE {where}
+"""
+
+
+def admin_session(session_id):
+    """One session with the admin columns, or None."""
+    if session_id > SQLITE_MAX_INTEGER:
+        return None
+    return db.query(ADMIN_SESSION_SQL.format(where="sessions.id = ?"), (session_id,), one=True)
+
+
+def session_outcome_problem(session_row, outcome):
+    """Why this outcome cannot be applied right now, as a message, or None when it can."""
+    ended = session_row["end_at"] <= utc_now().strftime(UTC_FORMAT)
+    status = session_row["status"]
+    if status == "cancelled":
+        return SESSION_ACTION_NOT_ALLOWED_ERROR
+    if not ended:
+        return SESSION_NOT_ENDED_ERROR
+    if outcome == "no-show":
+        if session_row["has_no_show"]:
+            return NO_SHOW_ALREADY_ERROR
+        if session_row["purchase_status"] != "active":
+            return NO_SHOW_REVOKED_ERROR
+        return None
+    # Completed or Missed: from unmarked, or switching from the other mark. Setting the same mark again changes nothing.
+    if status == SESSION_OUTCOMES[outcome]["status"]:
+        return SESSION_ACTION_NOT_ALLOWED_ERROR
+    return None
+
+
+def session_outcomes_for(session_row):
+    """The outcome buttons offered for a session in the admin lists, in a fixed order."""
+    return [outcome for outcome in SESSION_OUTCOMES if session_outcome_problem(session_row, outcome) is None]
+
+
+def sessions_to_mark():
+    """Ended sessions nobody has marked yet, oldest first (decision 4), each with its buttons and whether the tutor
+    can still mark it themselves (it ended less than MARK_WINDOW_DAYS days ago)."""
+    now = utc_now().strftime(UTC_FORMAT)
+    rows = db.query(
+        ADMIN_SESSION_SQL.format(where="sessions.status = 'upcoming' AND sessions.end_at <= ?")
+        + f" ORDER BY sessions.end_at, sessions.id LIMIT {SESSIONS_TO_MARK_SHOWN}",
+        (now,),
+    )
+    window_start = mark_window_start()
+    return [dict(row, outcomes=session_outcomes_for(row), tutor_can_mark=row["end_at"] > window_start) for row in rows]
+
+
+def admin_past_sessions(student_id):
+    """One student's ended sessions that were not cancelled, newest first, each with its buttons."""
+    rows = db.query(
+        ADMIN_SESSION_SQL.format(where="sessions.student_id = ? AND sessions.status <> 'cancelled' AND sessions.end_at <= ?")
+        + f" ORDER BY sessions.start_at DESC, sessions.id DESC LIMIT {ADMIN_PAST_SESSIONS_SHOWN}",
+        (student_id, utc_now().strftime(UTC_FORMAT)),
+    )
+    return [dict(row, outcomes=session_outcomes_for(row)) for row in rows]
+
+
+@app.route("/admin/sessions/<int:session_id>/<outcome>", methods=["GET", "POST"])
+@role_required("admin")
+def admin_session_action(session_id, outcome):
+    if outcome not in SESSION_OUTCOMES:
+        abort(404)
+    booked = admin_session(session_id)
+    if booked is None:
+        abort(404)
+
+    def show(error=None, typed="", status=200):
+        problem = session_outcome_problem(booked, outcome)
+        return render_template(
+            "admin_session_action.html", session_row=booked, outcome=outcome, details=SESSION_OUTCOMES[outcome],
+            allowed=problem is None, error=error or problem, typed=typed, max_length=MAX_ADMIN_REASON_LENGTH,
+            past_labels=PAST_LABELS,
+            # Decision 3: switching a mark after a no-show refund leaves the hours as they are, so the page says so.
+            switching_after_no_show=bool(booked["has_no_show"]) and outcome != "no-show",
+        ), status
+
+    if request.method == "GET":
+        return show()
+    if session_outcome_problem(booked, outcome) is not None:
+        # Checked again on submit: the session may have changed since the page loaded.
+        return show(status=400)
+
+    typed = request.form.get("reason", "")
+    reason, error = clean_admin_reason(typed)
+    if error:
+        return show(error, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+
+    now = utc_now().strftime(UTC_FORMAT)
+    new_status = SESSION_OUTCOMES[outcome]["status"]
+    old_status = booked["status"]
+    try:
+        with db.transaction() as con:
+            if outcome == "no-show":
+                # Missed, from any state but cancelled (an unmarked, Completed, or already Missed session), and only
+                # if no no-show was recorded yet (schema.sql's admin_actions_one_no_show_per_session is a second lock).
+                changed = con.execute(
+                    "UPDATE sessions SET status = 'missed' WHERE id = ? AND status <> 'cancelled' AND end_at <= ? "
+                    "AND NOT EXISTS (SELECT 1 FROM admin_actions "
+                    "WHERE action = 'tutor_no_show' AND session_id = sessions.id)",
+                    (session_id, now),
+                ).rowcount
+                if changed != 1:
+                    raise UndoAdminChange()
+                # The hours go back through the purchase's admin adjustment, the same column step 3 uses, so the
+                # balance math stays purchased + adjusted - used everywhere. Only an active purchase gets them.
+                if con.execute(
+                    "UPDATE purchases SET minutes_adjusted = minutes_adjusted + ? WHERE id = ? AND status = 'active'",
+                    (booked["minutes"], booked["purchase_id"]),
+                ).rowcount != 1:
+                    # The session already changed above. Raising undoes it too, so it is all or nothing.
+                    raise UndoAdminChange()
+                # Two records, one per change: the no-show on the session, and the hours on the purchase.
+                con.execute(
+                    "INSERT INTO admin_actions (admin_id, action, user_id, session_id, reason, created_at, updated_at) "
+                    "VALUES (?, 'tutor_no_show', ?, ?, ?, ?, ?)",
+                    (g.user["id"], booked["student_id"], session_id, reason, now, now),
+                )
+                con.execute(
+                    "INSERT INTO admin_actions (admin_id, action, user_id, purchase_id, session_id, minutes_change, "
+                    "reason, created_at, updated_at) VALUES (?, 'adjust_minutes', ?, ?, ?, ?, ?, ?, ?)",
+                    (g.user["id"], booked["student_id"], booked["purchase_id"], session_id, booked["minutes"],
+                     reason, now, now),
+                )
+            else:
+                # Repeats the page's rules: ended, not cancelled, and still in the state the page saw.
+                if con.execute(
+                    "UPDATE sessions SET status = ? WHERE id = ? AND status = ? "
+                    "AND status IN ('upcoming', 'completed', 'missed') AND end_at <= ?",
+                    (new_status, session_id, old_status, now),
+                ).rowcount != 1:
+                    raise UndoAdminChange()
+                # From unmarked it is a first mark; from the other mark it is a correction.
+                code = ("mark_" if old_status == "upcoming" else "change_to_") + new_status
+                con.execute(
+                    "INSERT INTO admin_actions (admin_id, action, user_id, session_id, reason, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (g.user["id"], code, booked["student_id"], session_id, reason, now, now),
+                )
+        changed = 1
+    except UndoAdminChange:
+        # db.transaction() undid every write made inside the block before the exception got here.
+        changed = 0
+    if changed != 1:
+        booked = admin_session(session_id)
+        return show(SESSION_CHANGED_ERROR, typed[:MAX_ADMIN_REASON_LENGTH], 400)
+
+    flash(f"{booked['student_first']} {booked['student_last']}, {boston_time(booked['start_at'])}: "
+          f"{SESSION_OUTCOMES[outcome]['done']}")
+    # Back to the student's admin page, where the session and the hours can be checked.
+    return redirect(url_for("admin_student_page", student_id=booked["student_id"]))
