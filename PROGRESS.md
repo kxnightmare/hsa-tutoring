@@ -643,3 +643,86 @@ Messaging, reload-based. Branch `milestone-9`, three steps, one commit each. Tes
 **Next**
 - Budom and I read this pull request before merging.
 - Milestone 10 (security pass, README, CS50 design notes) gets split into owned pieces once milestones 8 and 9 are merged.
+
+---
+
+## 2026-12-04 (Budom, new laptop and the milestone 9 review)
+
+**What I did**
+- Set up the project on my own laptop with Marcus's setup kit: command line tools, Homebrew, Python 3.15, and the GitHub command-line tool, logged in as budomezeani. Then the clone, my own `.env` and SECRET_KEY, the dummy database, both git hooks, and my private notes file. All 1162 tests passed on the fresh setup.
+- Pulled the merged two-laptop rules (pull request #9). 1165 tests, all passing.
+- Reviewed Marcus's milestone 9 pull request (#10, messaging): read the "Files changed" tab, ran all 1247 tests on the branch, and tried it in the browser (Avery and Paula each saw "Messages (1)"). Approved it from my account. Marcus merged it.
+- Started the `milestone-8` branch from the new `main`.
+
+**Things worth knowing**
+- On this Mac, port 5000 belongs to AirPlay Receiver, so `http://127.0.0.1:5000` shows an empty 403 page instead of the site. I run the site with `flask run --debug --port 5001`. Turning off AirPlay Receiver (System Settings, General, AirDrop and Handoff) frees port 5000 again.
+- The review checked the parts that matter most for minors: only the student, actively linked parents, and the tutor can open a thread (anything else is a 404), the database repeats that rule, and message text is always escaped.
+- One gap noted in the review, already in Marcus's known gaps: a family can still write to a deactivated tutor, and nobody reads it.
+
+---
+
+## 2026-12-05 (Budom, milestone 8)
+
+Milestone 8 was mine: the admin view. I made the design calls. Branch `milestone-8`, five commits, one per step (steps 1 to 4 on December 4, step 5 just after midnight). Tests went from 1247 to 1465, all passing.
+
+**What I did**
+1. Admin home (`/admin`): admins land here after logging in, and the nav has an Admin link. It lists every student with search by name or email, up to 100 at a time, each with Manage and Dashboard links.
+2. Tutors (`/admin/tutors`): every tutor grouped as waiting for approval, shown in search, hidden, rejected, no profile yet, or deactivated, with Approve, Reject, Hide, Show, Deactivate, and Reactivate. Every admin change goes into a new permanent record, `admin_actions`, with a required reason. The admin home shows the newest 20.
+3. Packages and hours (`/admin/students/<id>`): one page per student with parents, every purchase (bought, adjusted, used, left), and that student's admin history. Change hours, Add package, Revoke, and Restore.
+4. Session fixes: a "Sessions to mark" list on the admin home and a "Past sessions" list on each student page. Admins mark Completed or Missed, switch a mark, or record a tutor no-show.
+5. Message logs (`/admin/conversations/<id>`): each student page lists their threads. A thread opens read-only only after a reason is recorded.
+
+**Decisions (mine)**
+- Step 1: admins see student emails (as in the CRM), at most 100 students per page with search instead of page numbers, and only unusual account statuses are written out.
+- One admin role, all admins equal. No separate manager role.
+- Every admin change is saved together with its `admin_actions` record in one transaction, and the record can never be edited or deleted. A short reason (one line, at most 500 characters) is required for every action.
+- Tutors: approving also shows the tutor in search. A rejected tutor can still be approved, and a deactivated tutor can be reactivated. An approved tutor never goes back to pending (hide or deactivate instead). Deactivating is refused while the tutor has a session that has not ended, and those sessions are listed. On a deactivated tutor, actions that take something away (reject, hide) still work; approve and show wait for reactivation.
+- Hours: typed in half-hour steps, stored as minutes, at most 20 hours per change, chosen with Add or Remove buttons instead of a minus sign. Removing more than is left is refused. Revoking is refused while a session on that package has not ended. A revoked package can be restored.
+- Add package: any package that is for sale, with an optional Shopify order number. This is the only way a new student gets hours in the prototype.
+- Double clicks: the same package for the same student, or the same hours change on the same package, is refused for 60 seconds.
+- Sessions: admins can mark any ended, unmarked session with no 7-day limit, and switch between Completed and Missed. A marked session never goes back to unmarked, because a past session either happened or did not, and unmarking would reopen it for the tutor (whose mark is final, milestone 7).
+- Tutor no-show is one action: Missed plus the session's minutes back to its package, with two records (the no-show and the hours). Only one no-show per session. Correcting a mark later leaves the hours alone, and the page says so.
+- Message logs: found from the student's page, not a site-wide search. A reason unlocks one thread for one admin for 30 minutes. Read-only, the whole thread with no cap, full names and roles, no emails. Reading moves nobody's read marker and notifies nobody, but every reading is in the student's admin history.
+
+**Concepts I learned**
+- `@role_required("admin")` on every admin page: other roles get 403, logged-out visitors go to log in.
+- LIKE search with `escape_like`, so a typed `%` or `_` is a plain character, and asking for one extra row to know whether "more" exists.
+- An append-only table: triggers refuse every UPDATE and DELETE, so the record can be trusted.
+- Two locks on every rule: the page checks when the form arrives, and the UPDATE repeats the rule, with `rowcount` saying whether the change really happened. The database's own CHECKs and triggers are a third lock on the most important rules.
+- Undo by raising: when one part of a change fails inside `db.transaction()`, raising an exception undoes every write already made in the block.
+- Whole minutes and `Decimal` instead of floats, so 1.5 hours is exactly 90 minutes. `[0-9]` instead of `\d`, because `\d` also accepts digits from other alphabets.
+- GET for pages, POST with a CSRF token for every change, and a redirect after each POST so a refresh never repeats it.
+
+**Bugs found along the way**
+- The search trimmed spaces and then cut the text to 100 characters, which could leave spaces at the end and find nothing. It now trims again after the cut.
+- A double click on "Add 1 hour" would have added 2 hours. Found in the hand-check, fixed with the 60-second rule.
+- Several tests read the CSRF token from the nav's Log out form, so they could not notice a confirm form that lost its own token. Tests now read the token from inside each form.
+- One test switched on a Flask setting and cleaned up by deleting it instead of restoring it, which broke 6 unrelated tests in other files. `patch.dict` now puts it back exactly.
+- Sabotage checks found the UPDATE-level rules untested, since the page check always stopped the tests first. New tests feed the page check an old copy of the record, so each UPDATE must refuse on its own.
+- A cancelled session's confirm page would have shown a form that then failed. It now explains instead.
+- The 30-minute window was tested with the constant, so changing it to 60 passed. A test now uses a plain 30.
+- Test mistakes worth remembering: digits sort before letters (test students named "001" pushed the real ones out of the first 100), Jinja writes `'` as `&#39;`, and parent links can never be deleted (by design), so an empty test database is built from scratch instead.
+- The two clocks again: session tests use sessions dated 2025, which have ended by both the app's test clock (2030) and the database's real clock.
+
+**Shared files changed (for the pull request)**
+- `schema.sql`: one new table, `admin_actions`, with its triggers and DROP line. Steps 3 to 5 added action codes and the `purchase_id`, `minutes_change`, `session_id`, and `conversation_id` columns. No existing table changed.
+- `seed.py`: `admin_actions` added to the summary printed at the end.
+- `templates/layout.html`: an Admin nav link for admins (addition only).
+- `app.py`: admins land on `/admin`, and `/dashboard` sends admins there.
+- `tests/test_tables.py`: the list of every table includes `admin_actions`.
+- Old tests updated to my decisions, none deleted: `tests/test_login.py` and `tests/test_dashboard.py` (admins land on `/admin` instead of the home page).
+- `styles.css` and `db.py`: not changed.
+
+**Known gaps (later)**
+- Students cannot be deactivated or reactivated from the admin view (only tutors).
+- Admins cannot create tutors or packages, edit tutor profiles, assign packages to tutors, or hide reviews yet.
+- No charts or counts (sessions per week, cancellations, popular packages). Postponed until after the base case.
+- Giving the same package twice on purpose needs a one-minute wait.
+- "Recent admin actions" shows the newest 20, and each student page the newest 100. There is no full log page with filters.
+- Admins follow Marcus's cancel rule: any time before a session starts, never after.
+- The seed data has no ended, unmarked sessions, so "Sessions to mark" is empty after `python seed.py`.
+- The known gap from milestone 9 remains: a family can still write to a deactivated tutor.
+
+**Next**
+- Push `milestone-8` and open the pull request. Marcus reads it (step 3 touches hours, so line by line) and approves before I merge.
+- Milestone 10: split into owned pieces with Marcus once milestone 8 is merged.
