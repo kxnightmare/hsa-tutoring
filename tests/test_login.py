@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 # The app refuses to start without a SECRET_KEY. Tests use a harmless placeholder.
-os.environ.setdefault("SECRET_KEY", "test-only-not-secret")
+os.environ.setdefault("SECRET_KEY", "test-only-not-secret-at-least-32-characters")
 
 # werkzeug makes real password hashes for the test accounts.
 from werkzeug.security import generate_password_hash

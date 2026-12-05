@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 # patch temporarily replaces a function during one test.
 from unittest.mock import patch
 
-os.environ.setdefault("SECRET_KEY", "test-only-not-secret")
+os.environ.setdefault("SECRET_KEY", "test-only-not-secret-at-least-32-characters")
 
 from werkzeug.security import generate_password_hash
 

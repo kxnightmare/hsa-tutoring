@@ -28,7 +28,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 # The app refuses to start without a SECRET_KEY. Tests use a harmless placeholder.
-os.environ.setdefault("SECRET_KEY", "test-only-not-secret")
+os.environ.setdefault("SECRET_KEY", "test-only-not-secret-at-least-32-characters")
 
 # g is where the app keeps the logged-in user. Forbidden is the exception abort(403) raises.
 from flask import g

@@ -89,6 +89,26 @@ app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY")
 if not app.config["SECRET_KEY"]:
     raise RuntimeError("SECRET_KEY is not set. Copy .env.example to .env and fill it in.")
 
+# The example value from .env.example is public (it is on GitHub), so anyone could forge a login cookie with it,
+# including an admin's. A key shorter than MIN_SECRET_KEY_LENGTH is easier to guess. Both stop the app at startup.
+SECRET_KEY_PLACEHOLDER = "replace-me-with-a-long-random-string"
+MIN_SECRET_KEY_LENGTH = 32
+SECRET_KEY_HELP = 'Make one with: python -c "import secrets; print(secrets.token_hex(32))" and put it in .env.'
+
+
+def secret_key_problem(key):
+    """Why a SECRET_KEY must not be used, or None if it is fine. Checked once when the app starts."""
+    # Spaces around the value are ignored, so " replace-me-... " is still caught.
+    if key.strip() == SECRET_KEY_PLACEHOLDER:
+        return "SECRET_KEY is still the example value from .env.example. " + SECRET_KEY_HELP
+    if len(key) < MIN_SECRET_KEY_LENGTH:
+        return f"SECRET_KEY must be at least {MIN_SECRET_KEY_LENGTH} characters. " + SECRET_KEY_HELP
+    return None
+
+
+if secret_key_problem(app.config["SECRET_KEY"]):
+    raise RuntimeError(secret_key_problem(app.config["SECRET_KEY"]))
+
 # DATABASE is the path to the SQLite file. By default it is tutoring.db next to this file.
 # Reading it from the environment lets tests point the app at a temporary database instead.
 app.config["DATABASE"] = os.environ.get(
@@ -1019,6 +1039,37 @@ def can_act_for(student_id):
 
     # Tutors, and any role added later, get no access until a rule is written for them on purpose.
     return False
+
+
+# Security headers (security pass, Budom's decisions), added to every response: pages, error pages, and files
+# in static/. Each one tells the browser to refuse something the site never needs:
+#   X-Frame-Options: DENY            no other website may show these pages inside a frame. This stops
+#                                    "clickjacking", where an invisible framed page tricks someone into a click.
+#   Content-Security-Policy          only this site's own styles and files load, and no scripts at all
+#                                    (the site has none). Images may also come from https:// links, since a
+#                                    tutor photo may live elsewhere (schema.sql allows https:// photo links).
+#                                    frame-ancestors 'none' repeats the frame rule for newer browsers, and
+#                                    form-action 'self' means a form can only send to this site.
+#   X-Content-Type-Options: nosniff  the browser trusts the stated file type and never guesses, so an
+#                                    uploaded text file can never be run as a script.
+#   Referrer-Policy: same-origin     when a link leads to another site (like a meeting link), the browser
+#                                    does not tell it which page here it came from.
+SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'none'; img-src 'self' https:; object-src 'none'; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+}
+
+
+@app.after_request
+def add_security_headers(response):
+    for name, value in SECURITY_HEADERS.items():
+        response.headers[name] = value
+    return response
 
 
 # Pages for logged-in people show private details. Cache-Control: no-store tells the browser not to keep

@@ -26,7 +26,7 @@ import unittest
 from urllib.parse import quote
 
 # app.py refuses to start without a SECRET_KEY. Give it a harmless test value if none is set.
-os.environ.setdefault("SECRET_KEY", "test-only-not-secret")
+os.environ.setdefault("SECRET_KEY", "test-only-not-secret-at-least-32-characters")
 
 # These imports come after the SECRET_KEY line, because app.py checks for the key as soon as it loads.
 import db
