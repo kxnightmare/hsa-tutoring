@@ -45,7 +45,7 @@ class TestSecretKey(unittest.TestCase):
         self.assertIn("SECRET_KEY is not set", result.stderr)
 
     def test_the_app_starts_with_one(self):
-        result = run_python("import app; print('started')", SECRET_KEY="startup-test-only")
+        result = run_python("import app; print('started')", SECRET_KEY="startup-test-only-at-least-32-characters")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("started", result.stdout)
 
@@ -63,14 +63,14 @@ class TestProxySettingAtStartup(unittest.TestCase):
     def test_unset_or_zero_means_no_proxy(self):
         for value in ["", "0"]:
             with self.subTest(value=value):
-                result = run_python(self.CHECK, SECRET_KEY="startup-test-only", TRUSTED_PROXY_COUNT=value)
+                result = run_python(self.CHECK, SECRET_KEY="startup-test-only-at-least-32-characters", TRUSTED_PROXY_COUNT=value)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("ProxyFix", result.stdout)
 
     def test_a_proxy_count_turns_on_proxyfix_with_that_number(self):
         for value in ["1", "2"]:
             with self.subTest(value=value):
-                result = run_python(self.CHECK, SECRET_KEY="startup-test-only", TRUSTED_PROXY_COUNT=value)
+                result = run_python(self.CHECK, SECRET_KEY="startup-test-only-at-least-32-characters", TRUSTED_PROXY_COUNT=value)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.split(), ["ProxyFix", value])
 
@@ -86,14 +86,14 @@ class TestProxySettingAtStartup(unittest.TestCase):
             "print(client.get('/__ip_probe', environ_base={'REMOTE_ADDR': '10.0.0.5'},"
             " headers={'X-Forwarded-For': '198.51.100.23'}).get_data(as_text=True))\n"
         )
-        result = run_python(code, SECRET_KEY="startup-test-only", TRUSTED_PROXY_COUNT="1")
+        result = run_python(code, SECRET_KEY="startup-test-only-at-least-32-characters", TRUSTED_PROXY_COUNT="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "198.51.100.23")
 
     def test_a_bad_setting_stops_the_app_with_a_clear_message(self):
         for value in ["abc", "-1", "6", "1.5"]:
             with self.subTest(value=value):
-                result = run_python("import app", SECRET_KEY="startup-test-only", TRUSTED_PROXY_COUNT=value)
+                result = run_python("import app", SECRET_KEY="startup-test-only-at-least-32-characters", TRUSTED_PROXY_COUNT=value)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("TRUSTED_PROXY_COUNT must be a whole number", result.stderr)
 
@@ -104,7 +104,7 @@ class TestSeedCommand(unittest.TestCase):
         # The way everyone actually runs it: `python seed.py`, pointed at a throwaway database.
         with tempfile.TemporaryDirectory() as folder:
             database = os.path.join(folder, "seed-test.db")
-            env = dict(os.environ, SECRET_KEY="startup-test-only", DATABASE=database)
+            env = dict(os.environ, SECRET_KEY="startup-test-only-at-least-32-characters", DATABASE=database)
             result = subprocess.run(
                 [sys.executable, "seed.py"], cwd=PROJECT, env=env, capture_output=True, text=True, timeout=120,
             )

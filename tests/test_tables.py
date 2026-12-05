@@ -456,7 +456,7 @@ class TestSeed(unittest.TestCase):
     """seed.py must build a valid database, and be safe to run more than once."""
 
     def setUp(self):
-        os.environ.setdefault("SECRET_KEY", "test-only-not-secret")
+        os.environ.setdefault("SECRET_KEY", "test-only-not-secret-at-least-32-characters")
         import seed
         from app import app
         self.seed, self.app = seed, app
