@@ -93,7 +93,62 @@ def main():
         ("Riley", "Chen", None, "ACT and SAT strategy across every section",
          "Test prep is half content and half strategy. Sessions cover both.",
          ["ACT Prep", "SAT Math", "SAT Reading and Writing"], 1, 0),
+        # More tutors, so the directory has enough people for the filters and sorts to show real differences:
+        # every subject has at least one tutor, some tutors meet only in person, and open hours vary (OPEN_HOURS).
+        ("Hannah", "Park", "Hannah P", "Geometry and algebra, patient with students who find math stressful",
+         "Many of my students arrive saying they are bad at math. Most leave knowing that was never true.",
+         ["Geometry", "Algebra"], 1, 1),
+        ("Omar", "Haddad", None, "Physics concentrator, calculus and mechanics",
+         "I connect every formula to something that moves, spins, or falls, so the math has a reason.",
+         ["Physics", "Calculus"], 1, 0),
+        ("Claire", "Liu", "Claire L", "Molecular biology lab researcher, AP Biology and Chemistry",
+         "I teach science the way it is done in a lab: ask a question, test it, explain the result.",
+         ["Biology", "Chemistry"], 0, 1),
+        ("Daniel", "Mensah", None, "Computer science TA, intro programming and algebra",
+         "First programs are hard for everyone. Sessions build small working pieces, one at a time.",
+         ["Computer Science", "Algebra"], 1, 0),
+        ("Isabel", "Torres", "Isabel T", "Bilingual writer, Spanish and essay coaching",
+         "I help students write clearly in two languages, from grammar drills to college essays.",
+         ["Spanish", "Essay Writing"], 1, 1),
+        ("Nathan", "Cole", None, "Perfect ACT math score, test strategy for every level",
+         "Practice tests, timing drills, and a plan for the questions that are worth skipping.",
+         ["ACT Prep", "SAT Math"], 1, 0),
+        ("Fatima", "Rahman", "Fatima R", "English concentrator, SAT reading and essay writing",
+         "Strong reading comes from asking what the author wants. Sessions practice that question.",
+         ["SAT Reading and Writing", "Essay Writing"], 0, 1),
+        ("Leo", "Fischer", None, "Applied math, physics and calculus problem solving",
+         "Step-by-step problem solving, with lots of practice on the problems that look scary at first.",
+         ["Physics", "Calculus"], 1, 1),
+        ("Aisha", "Bello", "Aisha B", "Pre-med, biology from middle school through AP",
+         "Diagrams, flashcards that actually work, and practice questions in the style of the real exam.",
+         ["Biology"], 1, 0),
+        ("Ben", "Goldberg", None, "Math team coach, algebra through SAT math",
+         "I coach math like a sport: warm up, drill the basics, then take on harder problems.",
+         ["Algebra", "Geometry", "SAT Math"], 0, 1),
+        ("Chloe", "Dubois", "Chloe D", "History and literature, essays and research papers",
+         "Good essays start with a good question. Sessions find that question, then build the argument.",
+         ["Essay Writing"], 1, 0),
+        ("Kenji", "Watanabe", None, "Computer science and math, beginner friendly",
+         "I teach coding and algebra side by side, since each one makes the other easier.",
+         ["Computer Science", "Algebra"], 1, 1),
+        ("Olivia", "Grant", "Olivia G", "Chemistry concentrator, AP and honors chemistry",
+         "Chemistry is mostly a few big ideas used over and over. Sessions make those ideas solid.",
+         ["Chemistry"], 1, 0),
+        ("Tomas", "Silva", None, "Native Portuguese and Spanish speaker, conversation practice",
+         "Speaking from the first minute, with grammar explained when a mistake comes up.",
+         ["Spanish"], 0, 1),
+        ("Nina", "Kapoor", "Nina K", "Geometry, calculus, and ACT math",
+         "I break hard problems into small steps and check understanding at every one.",
+         ["Geometry", "Calculus", "ACT Prep"], 1, 0),
     ]
+
+    # Open hours in Boston time (first hour, hour the last slot ends) for tutors who are not open 4 PM to 8 PM.
+    # The first six tutors keep 4 PM to 8 PM, since the sample sessions below sit inside those hours.
+    open_hours = {
+        "Hannah": (9, 12), "Omar": (18, 22), "Claire": (13, 17), "Daniel": (19, 22), "Isabel": (10, 14),
+        "Nathan": (15, 19), "Fatima": (9, 11), "Leo": (17, 21), "Aisha": (12, 15), "Ben": (8, 11),
+        "Chloe": (14, 18), "Kenji": (18, 21), "Olivia": (11, 14), "Tomas": (16, 19), "Nina": (13, 16),
+    }
     tutors = {}
     for first, last, display, headline, bio, subject_list, online, in_person in tutors_data:
         tutor_id = add_user(password_hash, "tutor", first, last, f"{first.lower()}.{last.lower()}@example.edu")
@@ -180,12 +235,16 @@ def main():
 
     # --- Packages (prices in cents, lengths in minutes) ---
     packages_data = [
-        ("Free Consultation", "A short intro call to find the right tutor.", 15, 0, ["Avery", "Jordan", "Priya", "Mateo", "Sam", "Riley"]),
-        ("SAT Private Tutoring (10 hours)", "One-on-one SAT prep.", 600, 90000, ["Avery", "Riley", "Jordan"]),
-        ("Math Tutoring (5 hours)", "Algebra through calculus.", 300, 42500, ["Avery", "Sam"]),
-        ("Writing Tutoring (5 hours)", "Essays and school writing.", 300, 42500, ["Jordan"]),
-        ("Science Tutoring (5 hours)", "Chemistry, biology, and physics.", 300, 42500, ["Priya", "Sam"]),
-        ("Language Tutoring (5 hours)", "Spanish conversation and grammar.", 300, 40000, ["Mateo"]),
+        # The free consultation is with any approved tutor, so it lists every one of them.
+        ("Free Consultation", "A short intro call to find the right tutor.", 15, 0, list(tutors)),
+        ("SAT Private Tutoring (10 hours)", "One-on-one SAT prep.", 600, 90000,
+         ["Avery", "Riley", "Jordan", "Nathan", "Fatima", "Ben", "Nina"]),
+        ("Math Tutoring (5 hours)", "Algebra through calculus.", 300, 42500,
+         ["Avery", "Sam", "Hannah", "Omar", "Daniel", "Leo", "Ben", "Kenji", "Nina"]),
+        ("Writing Tutoring (5 hours)", "Essays and school writing.", 300, 42500, ["Jordan", "Isabel", "Fatima", "Chloe"]),
+        ("Science Tutoring (5 hours)", "Chemistry, biology, and physics.", 300, 42500,
+         ["Priya", "Sam", "Omar", "Claire", "Leo", "Aisha", "Olivia"]),
+        ("Language Tutoring (5 hours)", "Spanish conversation and grammar.", 300, 40000, ["Mateo", "Isabel", "Tomas"]),
     ]
     packages = {}
     for n, (name, description, minutes, price, tutor_names) in enumerate(packages_data, start=1):
@@ -226,11 +285,13 @@ def main():
     # An admin adjustment: one student got an extra hour as a goodwill credit.
     db.execute("UPDATE purchases SET minutes_adjusted = 60 WHERE id = ?", (purchases[("Noah", "Math Tutoring (5 hours)")],))
 
-    # --- Availability: each approved tutor is open 4 PM to 8 PM Boston time for the next 7 days ---
-    for tutor_id in tutors.values():
+    # --- Availability: each approved tutor is open for the next 7 days, 4 PM to 8 PM Boston time unless
+    # open_hours above gives that tutor different hours ---
+    for tutor_name, tutor_id in tutors.items():
+        first_hour, last_hour = open_hours.get(tutor_name, (16, 20))
         for day_offset in range(1, 8):
             day = today + timedelta(days=day_offset)
-            for hour in range(16, 20):
+            for hour in range(first_hour, last_hour):
                 start = boston_to_utc(day, hour)
                 end = boston_to_utc(day, hour + 1)
                 db.execute(

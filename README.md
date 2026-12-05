@@ -73,7 +73,7 @@ Every sample account uses the same password: `dev-password-123`
 | Parent | `marco.rivera@example.edu` | A parent with no children linked yet, for trying link codes |
 | Pending tutor | `morgan.hayes@example.edu` | A tutor whose profile is not public until an admin approves it |
 
-The other sample tutors (Jordan Okafor, Priya Shah, Mateo Ruiz, Sam Patel, Riley Chen) and students (Zoe Martinez, Liam O'Neil, Maya Johnson, Ethan Wright, Ava Nguyen, Lucas Garcia) log in the same way: `first.last@example.edu` in lowercase (Liam's is `liam.oneil@example.edu`).
+The sample data has 21 approved tutors (some online only, some in person only, with different open hours) and 10 students. Every other sample account logs in the same way: `first.last@example.edu` in lowercase (for example `hannah.park@example.edu`, or `liam.oneil@example.edu` for Liam O'Neil). Public pages hide tutors' full last names, so the admin pages are the place to look them up.
 
 New accounts can also be made at `/signup`.
 
