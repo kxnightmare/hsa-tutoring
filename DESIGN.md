@@ -16,7 +16,7 @@ The site is a Flask app on top of one SQLite database. There is no JavaScript fr
 | `schema.sql` | All 23 tables and 99 triggers. The triggers are the database's own rules: hours can never go below zero, a booked session must sit inside the tutor's open hours, nothing is ever deleted, and more. |
 | `seed.py` | Rebuilds `tutoring.db` with made-up sample data (21 tutors, 10 students, parents, packages, sessions, messages). |
 | `templates/` | 45 Jinja pages, all extending `layout.html`. |
-| `tests/` | 31 test files, about 1,400 tests, run with `python -m unittest discover tests`. |
+| `tests/` | 32 test files, 1,477 tests, run with `python -m unittest discover tests`. |
 
 **How a request flows.** Before every request, `load_logged_in_user()` reads the signed login cookie (which holds only a user id and a session version) and loads that user into `g.user`. Routes are guarded by decorators: `login_required`, and `role_required("admin")` and the like. Pages about one student also call `can_act_for(student_id)`, which allows the student, a parent with an active link, or an admin, and nobody else. A failed ownership check returns 404, not 403, so guessing ids reveals nothing.
 
@@ -31,7 +31,7 @@ The site is a Flask app on top of one SQLite database. There is no JavaScript fr
 **Rules that apply everywhere:**
 - Times are stored in UTC and shown in Boston time.
 - Money is stored in cents and time in minutes, so all math is with whole numbers.
-- Nothing is deleted. Every table has a status column instead, and a `_no_delete` trigger refuses DELETE.
+- Nothing is deleted. Every table has a status column instead, and a `_no_delete` trigger refuses DELETE. The one exception is the security logs (failed logins, sign-up attempts, and wrong link codes): they hold IP addresses, so `delete_old_records()` in `app.py` removes rows older than 30 days.
 - Every form has a CSRF token (Flask-WTF), and every response carries security headers that stop other sites from framing the pages.
 
 ## Key design decisions
@@ -138,7 +138,7 @@ Budom hit this first in milestone 7, and I hit it again in milestone 9.
 
 ## AI disclosure
 
-Both Budom and I used Claude (Anthropic's AI assistant) through Claude Code, a tool that runs in the terminal and can read the project, run commands, and edit files. I used it on my laptop for my milestones, and Budom used it on his laptop for his.
+Both Budom and I used Claude (Anthropic's AI assistant) through Claude Code, a tool that runs in the terminal and can read the project, run commands, and edit files. I used it on my laptop for my milestones. Budom used it the same way for his: milestones 4 and 7 on my laptop, with Budom driving and making the decisions, and milestone 8 on his own laptop.
 
 **How I used it.** I am a beginner, so I set it up to teach first. Before each step it explained the concepts involved (branches, JOINs, transactions, CSRF), asked me the design questions with a recommendation for each, and waited for my answer. I made every design decision credited to me above. It wrote most of the code and tests for my milestones, and I read the code, tried every step in the browser, and approved each commit. It also ran a "sabotage check" on every step: breaking each rule in the code on purpose and confirming a test fails. I used it to review Budom's pull requests too, and to draft the README and this document, which I then checked and edited.
 
@@ -148,4 +148,4 @@ Both Budom and I used Claude (Anthropic's AI assistant) through Claude Code, a t
 
 **Example 3: a wrong number (rejected).** At the end of milestone 4 it reported 607 passing tests, but the real test output said 604. Since then the rule is that test counts in my notes and pull requests come only from actual test output, never from memory or a summary.
 
-**Budom's examples** (milestone 8): when he asked why a marked session could never go back to unmarked, Claude explained it was a recommendation, not a database limit, offered an Unmark button, and gave the reason against it; Budom kept the rule, now knowing why. And its first tests for the 30-minute message log window used the same setting as the code, so changing 30 to 60 still passed; the fix was a test that writes the number 30 itself. He also caught it describing one of my existing rules wrongly (when admins can cancel a session) and checked claims like that against the code and tests instead of taking them as given.
+**Budom's examples** (milestone 8): when he asked why a marked session could never go back to unmarked, Claude explained it was a recommendation, not a database limit, offered an Unmark button, and gave the reason against it; Budom kept the rule, now knowing why. And its first tests for the 30-minute message log window used the same setting as the code, so changing 30 to 60 still passed; the fix was a test that writes the number 30 itself. Claude also once described one of my existing rules wrongly (when admins can cancel a session), then corrected itself after checking the code. Since then he checks claims like that against the code and tests instead of taking them as given.

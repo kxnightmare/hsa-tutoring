@@ -65,10 +65,10 @@ Every sample account uses the same password: `dev-password-123`
 
 | Account | Email | Good for trying |
 |---|---|---|
-| Admin | `admin@example.edu` | Admin home (`/admin`): student search, the To mark list, tutor approvals (Morgan Hayes is waiting), packages and hours, message logs |
+| Admin | `admin@example.edu` | Admin home (`/admin`): student search, the To mark list (empty until a session ends without a mark), tutor approvals (Morgan Hayes is waiting), packages and hours, message logs |
 | Tutor | `avery.lin@example.edu` | My schedule (`/tutor`): meeting links, marking, cancelling, open times (`/tutor/times`), messages |
 | Student | `ella.brooks@example.edu` | Dashboard, booking from a tutor's page, a message thread with Avery |
-| Student | `noah.kim@example.edu` | A package with an extra hour an admin added |
+| Student | `noah.kim@example.edu` | A package with one extra hour on top of what was bought |
 | Parent | `paula.rivera@example.edu` | Two children (Sofia and Diego) with no logins of their own, booking for a child, a message thread as a parent |
 | Parent | `marco.rivera@example.edu` | A parent with no children linked yet, for trying link codes |
 | Pending tutor | `morgan.hayes@example.edu` | A tutor whose profile is not public until an admin approves it |
@@ -92,7 +92,7 @@ source venv/bin/activate
 python -m unittest discover tests
 ```
 
-The last line should say `OK`. The tests build their own temporary databases, so they never touch `tutoring.db`.
+The last line should say `OK`. On a fresh clone it says `OK (skipped=7)`: those 7 tests check the local git hooks, which a fresh clone does not have installed yet. The tests build their own temporary databases, so they never touch `tutoring.db`.
 
 ## Files
 
