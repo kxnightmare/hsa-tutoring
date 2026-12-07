@@ -2,7 +2,7 @@
 
 A tutoring website for Harvard Student Agencies (HSA), built by Marcus Knight and Budom Ezeani as a CS50 final project.
 
-Video: VIDEO_URL_GOES_HERE
+Video: https://youtu.be/Bp7ZVlR3ER8
 
 ## What it is
 
