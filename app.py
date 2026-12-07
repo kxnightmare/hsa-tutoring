@@ -1170,7 +1170,7 @@ def account():
         parents=parents,
         my_code_expires=my_code_expires,
         children=children,
-        can_add_child=me["role"] == "parent" and active_child_count(me["id"]) < MAX_CHILDREN,
+        can_add_child=can_add_child(me),
     )
 
 
@@ -2191,6 +2191,11 @@ def active_child_count(parent_id):
     )["n"]
 
 
+def can_add_child(user):
+    """True if this logged-in user is a parent who is still under the MAX_CHILDREN cap (decides the Add a child links)."""
+    return user["role"] == "parent" and active_child_count(user["id"]) < MAX_CHILDREN
+
+
 @app.route("/children/new", methods=["GET", "POST"])
 @role_required("parent")
 def add_child():
@@ -2747,7 +2752,7 @@ def my_dashboard():
         if len(children) == 1:
             return redirect(url_for("student_dashboard", student_id=children[0]["id"]))
         # Zero or several children: a short list (zero shows how to add or link a child).
-        return render_template("choose_dashboard.html", children=children)
+        return render_template("choose_dashboard.html", children=children, can_add_child=can_add_child(g.user))
 
     # Tutors have their own schedule page instead (milestone 7).
     if role == "tutor":
@@ -2877,6 +2882,10 @@ def student_dashboard(student_id):
         "dashboard.html", student=student, upcoming=upcoming, with_hours=with_hours, used_up=used_up,
         join_opens_minutes=JOIN_OPENS_MINUTES, past=past, cancelled=cancelled, past_labels=PAST_LABELS,
         cancelled_by_labels=CANCELLED_BY_LABELS, history_limit=DASHBOARD_HISTORY_LIMIT, my_tutors=my_tutors,
+        # A parent also gets a row to switch between their children and to add one. family_children only ever lists
+        # this parent's own children, so an admin or a student viewing the page gets an empty list and no row.
+        family=family_children(g.user["id"]) if g.user["role"] == "parent" else [],
+        can_add_child=can_add_child(g.user),
     )
 
 

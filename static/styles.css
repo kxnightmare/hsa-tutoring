@@ -400,6 +400,45 @@ body {
     border-bottom: 1px solid #eee;
 }
 
+/* The row of actions under each child's name (Dashboard, welcome answers, codes, Stop managing).
+   Five floated items did not fit beside the name and spilled into the next child's row,
+   so here they line up in a wrapping row instead. */
+.child-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem 1rem;
+    margin-top: 0.35rem;
+}
+
+/* Inside that row, the usual float and left margin of child-action are switched off: the gap spaces them instead. */
+.child-actions .child-action {
+    float: none;
+    margin-left: 0;
+}
+
+/* The small forms ("Invite another parent", "Set up a login") sit in the row like the links do. */
+.child-actions .inline-form {
+    margin: 0;
+}
+
+/* A small crimson outlined button, used for the Account page's form buttons instead of the browser's gray default. */
+.outline-button {
+    font: inherit;
+    font-size: 0.9em;
+    color: #a51c30;
+    background: white;
+    border: 1px solid #a51c30;
+    border-radius: 4px;
+    padding: 0.15rem 0.6rem;
+    cursor: pointer;
+}
+
+.outline-button:hover,
+.outline-button:focus {
+    background: #fbeef0;
+}
+
 /* ---------- Sign-up (milestone 4, step 6) ---------- */
 
 /* The two "who is signing up" choices: side by side on wide screens, stacked on phones. */
@@ -805,4 +844,24 @@ body {
 .home-card p {
     margin: 0;
     color: #444;
+}
+
+
+/* A plain text link in the site's crimson, for links that would otherwise be the browser's default blue. */
+.text-link {
+    color: #a51c30;
+}
+
+/* The parent's row under a child's name on the dashboard: the other children, and Add a child. */
+.family-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.4rem;
+    margin-top: -0.5rem;
+}
+
+/* Add a child sits a little apart from the children's names, since it does something different. */
+.family-add {
+    margin-left: 0.8rem;
 }

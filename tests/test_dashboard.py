@@ -215,6 +215,52 @@ class TestDashboardAddress(DashboardTestCase):
         self.assertEqual(client.get("/dashboard").headers["Location"], "/students/1/dashboard")
 
 
+class TestParentFamilyRow(DashboardTestCase):
+    """A parent's dashboard has a row to switch children and an Add a child link (not just on Account)."""
+
+    def family_row(self, html):
+        """The family row's HTML, or None when the page has none."""
+        found = re.search(r'<p class="family-bar" id="family-bar">(.*?)</p>', html, re.S)
+        return found.group(1) if found else None
+
+    def test_a_parent_can_switch_children_and_add_one(self):
+        row = self.family_row(self.browser("paula@example.edu").get("/students/5/dashboard").get_data(as_text=True))
+        self.assertIsNotNone(row)
+        # Maya's page is open, so José is the link; Maya's own page is not linked to itself.
+        self.assertIn('href="/students/7/dashboard"', row)
+        self.assertNotIn('href="/students/5/dashboard"', row)
+        self.assertIn('href="/children/new"', row)
+
+    def test_a_parent_with_one_child_still_gets_add_a_child(self):
+        # Rob has only Sam, so /dashboard skips the chooser and lands straight on Sam's page.
+        row = self.family_row(self.browser("rob@example.edu").get("/students/1/dashboard").get_data(as_text=True))
+        self.assertIn('href="/children/new"', row)
+
+    def test_the_chooser_page_has_add_a_child_too(self):
+        html = self.browser("paula@example.edu").get("/dashboard").get_data(as_text=True)
+        self.assertIn('href="/children/new"', html)
+
+    def test_no_row_for_the_student_or_an_admin(self):
+        for email in ["sam@example.edu", "admin@example.edu"]:
+            with self.subTest(email=email):
+                html = self.browser(email).get("/students/1/dashboard").get_data(as_text=True)
+                self.assertIsNone(self.family_row(html))
+                self.assertNotIn('href="/children/new"', html)
+
+    def test_never_lists_another_family(self):
+        # Rob's row only has Sam: Paula's children Maya and José never show up on it.
+        row = self.family_row(self.browser("rob@example.edu").get("/students/1/dashboard").get_data(as_text=True))
+        self.assertNotIn("/students/5/", row)
+        self.assertNotIn("/students/7/", row)
+
+    def test_add_a_child_is_hidden_at_the_cap(self):
+        with patch("app.MAX_CHILDREN", 2):
+            client = self.browser("paula@example.edu")
+            row = self.family_row(client.get("/students/5/dashboard").get_data(as_text=True))
+            self.assertNotIn('href="/children/new"', row)
+            self.assertNotIn('href="/children/new"', client.get("/dashboard").get_data(as_text=True))
+
+
 class TestUpcomingSessions(DashboardTestCase):
 
     def test_soonest_first(self):
