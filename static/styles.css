@@ -536,6 +536,8 @@ body {
 /* The "Change answers" link beside each child, pushed to the right. */
 .child-action {
     float: right;
+    /* Space on the left keeps two links floated side by side from running together. */
+    margin-left: 1rem;
     color: #a51c30;
 }
 
@@ -713,4 +715,94 @@ body {
     margin-left: 0.4rem;
     color: #a51c30;
     font-size: 0.9em;
+}
+
+
+/* ---------- Home page ---------- */
+
+/* The top of the home page: everything centered, with room above and below. */
+.hero {
+    text-align: center;
+    padding: 2rem 0 2.5rem;
+}
+
+/* The Harvard Student Agencies logo. max-width keeps it from filling the screen on wide monitors. */
+.hero-logo {
+    width: 100%;
+    max-width: 260px;
+    height: auto;
+}
+
+/* The title under the logo, a bit larger than other pages' headings. */
+.hero h1 {
+    font-size: 2.4rem;
+    margin: 1.25rem 0 0.5rem;
+}
+
+/* The one-line description. max-width keeps the line short enough to read easily. */
+.hero-text {
+    font-size: 1.15rem;
+    color: #555;
+    max-width: 36rem;
+    margin: 0 auto 1.5rem;
+}
+
+/* button-row lines the buttons up on the left; on the home page they sit in the middle. */
+.hero-buttons {
+    justify-content: center;
+}
+
+/* A link styled as a filled crimson button (a link, not a <button>, because it only opens a page). */
+.button-link {
+    display: inline-block;
+    background: #a51c30;
+    color: white;
+    border: 1px solid #a51c30;
+    border-radius: 4px;
+    padding: 0.6rem 1.2rem;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.button-link:hover,
+.button-link:focus {
+    background: #8a1727;
+    border-color: #8a1727;
+}
+
+/* The second, less important button: outlined instead of filled. */
+.button-link.secondary {
+    background: white;
+    color: #a51c30;
+}
+
+.button-link.secondary:hover,
+.button-link.secondary:focus {
+    background: #fbeef0;
+}
+
+/* The three cards: as many 240px-wide columns as fit, so a phone shows them stacked. */
+.home-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 1rem;
+}
+
+/* One card, matching the white boxes on the tutor directory, with a crimson line on top. */
+.home-card {
+    background: white;
+    border: 1px solid #e2e2e2;
+    border-top: 3px solid #a51c30;
+    border-radius: 8px;
+    padding: 1rem 1.25rem;
+}
+
+.home-card h2 {
+    font-size: 1.15rem;
+    margin: 0 0 0.5rem;
+}
+
+.home-card p {
+    margin: 0;
+    color: #444;
 }

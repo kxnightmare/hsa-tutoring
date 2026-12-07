@@ -234,6 +234,20 @@ class TestSettingUpALogin(SetupTestCase):
     def test_the_sign_up_page_links_to_it(self):
         self.assertIn('href="/signup/setup"', app.test_client().get("/signup").get_data(as_text=True))
 
+    def test_the_student_sign_up_form_links_to_it_before_the_form(self):
+        # A student who skips the first page still sees the setup code option, above the boxes they would fill in.
+        html = app.test_client().get("/signup/student").get_data(as_text=True)
+        self.assertIn('href="/signup/setup"', html)
+        self.assertLess(html.index('href="/signup/setup"'), html.index("<form"))
+
+    def test_the_student_sign_up_form_still_links_to_it_after_a_mistake(self):
+        # The form is shown again with errors after a bad try; the setup code option must not disappear then.
+        client = app.test_client()
+        response = client.post("/signup/student", data={"csrf_token": self.page_token(client, "/signup/student")})
+        # 400 means the form came back with error messages (nothing was saved).
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('href="/signup/setup"', response.get_data(as_text=True))
+
     def test_maya_gets_her_own_login_on_the_same_account(self):
         users_before = self.db_value("SELECT count(*) FROM users")
         _, code = self.make_setup_code(self.browser("paula@example.edu"), 5)

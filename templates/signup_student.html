@@ -11,6 +11,16 @@
 {% block main %}
     <h1>Student sign-up</h1>
 
+    {#
+      A student whose parent already made them an account should not make a second one here:
+      the setup code gives them a login on that same account, so their sessions and hours stay together.
+      signup.html has this link too, but a student who clicks "I'm a student" right away would miss it.
+    #}
+    <p class="reminder" id="setup-code-note">
+        Already signed up by a parent or guardian? Students with a setup code from a parent should
+        <a href="{{ url_for('setup_login') }}">use the setup code instead</a>, so sessions and hours stay on one account.
+    </p>
+
     {# limit_error: this computer reached the sign-up limit. Nothing typed was checked, so no field has details. #}
     {% if limit_error %}
         <p class="form-error" role="alert">{{ limit_error }}</p>

@@ -646,6 +646,43 @@ Messaging, reload-based. Branch `milestone-9`, three steps, one commit each. Tes
 
 ---
 
+## 2026-12-04 (Marcus, milestones 9 and two-laptop rules merged)
+
+**What I did**
+- Merged pull request #9 (team rules for two laptops) into `main`. The rules in CONTRIBUTING.md now apply: own branches only, merge `main` into an open branch (never rebase), the other person approves on GitHub, then the owner merges.
+- Merged `main` into `milestone-9` (a merge, not a rebase), rebuilt the database, and ran every test (1247 passing) before pushing.
+- Budom approved pull request #10 (milestone 9 messaging) from his own GitHub account, the first approval recorded on GitHub. Then I merged it.
+- Deleted the `two-laptops` and `milestone-9` branches on GitHub and on my laptop, rebuilt the database from `main`, and ran every test: 1247 passing.
+
+**Where things stand**
+- Done and on `main`: milestones 0 to 7 and 9.
+- Milestone 8 (admin view) is Budom's. He waited for #10 to merge before starting it, since it touches files milestone 9 changed.
+- No open pull requests. `main` is the only branch on GitHub.
+
+**Bugs found along the way**
+- Switching from `milestone-9` back to `main`, `python seed.py` crashed with a FOREIGN KEY error. The old `tutoring.db` still had the messaging tables, which `main`'s schema did not know to drop, and they still pointed at `users`. Fix: delete `tutoring.db` and run `python seed.py` again. Now that milestone 9 is on `main`, this only comes back when a branch adds tables and `main` does not have them yet.
+
+**Milestone 10 split (proposed, waiting on Budom's OK)**
+
+| Piece | What it covers | Owner |
+|---|---|---|
+| A. Production settings | Debug off, `SESSION_COOKIE_SECURE=1`, refuse to start without real settings, security headers | Marcus |
+| B. Route check | Every page's login, role, and ownership rules, with tests for anything missing. Each person checks the other's milestones. | Marcus checks 4, 7, 8. Budom checks 3, 5, 6, 9. After milestone 8 merges. |
+| C. Small gap fixes (no email needed) | Family cancel save rechecks the 24-hour line, no messaging a deactivated tutor, "Back to my schedule" on the tutor cancel page | Each person fixes the gaps in their own milestones |
+| D. README.md | Setup, `.env`, seed, run, seeded logins, video link | Marcus |
+| E. DESIGN.md | Key decisions, hardest problem, looking back, AI disclosure | Each writes the sections for their own milestones. Marcus puts it together. |
+| F. Video | Up to 3 minutes for CS50 | Both, at the end |
+
+- Already done in the milestone 4 follow-up, so not part of milestone 10: per-computer login limits, the sign-up limit per computer, and the 30-day cleanup of `failed_logins`.
+- Anything that needs email sending stays out, since no milestone owns email yet.
+
+**Next**
+- Budom: milestone 8 on branch `milestone-8`.
+- Me: once Budom agrees to the split, start piece A on a new branch.
+- Not code: tell Noah (TF) about the two-laptop change, check the welcome questions with Denise and Kaylee, and get HSA ownership and liability in writing.
+
+---
+
 ## 2026-12-04 (Budom, new laptop and the milestone 9 review)
 
 **What I did**

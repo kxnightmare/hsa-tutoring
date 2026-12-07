@@ -9,8 +9,42 @@
 
 {# Everything in this block goes inside <main> in layout.html. #}
 {% block main %}
-    <h1>Hello HSA</h1>
-    {# Point visitors to the first real feature. url_for builds the link from the tutors() function in app.py. #}
-    <p>Browse approved tutors, filter by subject or format, and search by keyword.</p>
-    <p><a href="{{ url_for('tutors') }}">Find a tutor</a></p>
+    {# The top of the page: the Harvard Student Agencies logo, the title, and the main buttons. #}
+    <section class="hero">
+        {# The logo is a file in static/, so it loads from this site (the security headers allow that). alt text names it for screen readers. #}
+        <img class="hero-logo" src="{{ url_for('static', filename='hsa-logo.png') }}" alt="Harvard Student Agencies">
+        <h1>This is HSA Tutoring</h1>
+        <p class="hero-text">One-on-one tutoring from Harvard students. Find a tutor, book a session, and keep track of every hour in one place.</p>
+
+        {# The buttons change with login. g.user is None when nobody is logged in (set in app.py before every request). #}
+        <div class="button-row hero-buttons">
+            {# url_for builds each link from the function name in app.py, so a URL can change later in one place. #}
+            <a class="button-link" href="{{ url_for('tutors') }}">Find a tutor</a>
+            {% if not g.user %}
+                <a class="button-link secondary" href="{{ url_for('signup') }}">Sign up</a>
+            {% elif g.user.role in ("student", "parent") %}
+                <a class="button-link secondary" href="{{ url_for('my_dashboard') }}">Go to my dashboard</a>
+            {% elif g.user.role == "tutor" %}
+                <a class="button-link secondary" href="{{ url_for('tutor_home') }}">Go to my schedule</a>
+            {% elif g.user.role == "admin" %}
+                <a class="button-link secondary" href="{{ url_for('admin_home') }}">Go to admin</a>
+            {% endif %}
+        </div>
+    </section>
+
+    {# Three short cards, one for each kind of account, so a visitor can see what the site does for them. #}
+    <section class="home-cards">
+        <div class="home-card">
+            <h2>Students and parents</h2>
+            <p>Book open times straight from a tutor's page, see sessions and hours left on one dashboard, and message tutors directly. Parents can manage each child's account.</p>
+        </div>
+        <div class="home-card">
+            <h2>Tutors</h2>
+            <p>See upcoming sessions, add a meeting link, mark sessions after they happen, and set their own open hours.</p>
+        </div>
+        <div class="home-card">
+            <h2>HSA staff</h2>
+            <p>Approve new tutors, manage packages and hours, and fix session marks, with a recorded reason for every change.</p>
+        </div>
+    </section>
 {% endblock %}
