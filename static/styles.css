@@ -422,8 +422,8 @@ body {
     margin: 0;
 }
 
-/* Their buttons match the crimson outlined buttons elsewhere instead of the browser's gray default. */
-.child-actions button {
+/* A small crimson outlined button, used for the Account page's form buttons instead of the browser's gray default. */
+.outline-button {
     font: inherit;
     font-size: 0.9em;
     color: #a51c30;
@@ -434,8 +434,8 @@ body {
     cursor: pointer;
 }
 
-.child-actions button:hover,
-.child-actions button:focus {
+.outline-button:hover,
+.outline-button:focus {
     background: #fbeef0;
 }
 
@@ -844,4 +844,24 @@ body {
 .home-card p {
     margin: 0;
     color: #444;
+}
+
+
+/* A plain text link in the site's crimson, for links that would otherwise be the browser's default blue. */
+.text-link {
+    color: #a51c30;
+}
+
+/* The parent's row under a child's name on the dashboard: the other children, and Add a child. */
+.family-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.4rem;
+    margin-top: -0.5rem;
+}
+
+/* Add a child sits a little apart from the children's names, since it does something different. */
+.family-add {
+    margin-left: 0.8rem;
 }

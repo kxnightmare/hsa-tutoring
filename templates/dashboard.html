@@ -16,6 +16,28 @@
 {% block main %}
     <h1>{{ student.first_name }} {{ student.last_name }}</h1>
 
+    {#
+      Parents only: switch to another child's dashboard, or add a child, without going through Account.
+      family comes from family_children() in app.py, so it only ever holds this parent's own children.
+    #}
+    {% if family %}
+        <p class="family-bar" id="family-bar">
+            <span class="muted">Children:</span>
+            {% for child in family %}
+                {# The child whose dashboard is open is shown in bold instead of as a link. #}
+                {% if child.id == student.id %}
+                    <strong>{{ child.first_name }}</strong>
+                {% else %}
+                    <a class="text-link" href="{{ url_for('student_dashboard', student_id=child.id) }}">{{ child.first_name }}</a>
+                {% endif %}
+                {% if not loop.last %}<span class="muted">·</span>{% endif %}
+            {% endfor %}
+            {% if can_add_child %}
+                <a class="text-link family-add" href="{{ url_for('add_child') }}">+ Add a child</a>
+            {% endif %}
+        </p>
+    {% endif %}
+
     {# id="upcoming" marks where this section starts, so the page can link to it and tests can find it. #}
     <h2 id="upcoming">Upcoming sessions</h2>
     {% if upcoming %}
@@ -23,7 +45,7 @@
             {% for item in upcoming %}
                 <li>
                     {# Each session's page has the details and, when allowed, the Cancel button. #}
-                    <a href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
+                    <a class="text-link" href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
                         {{ item.start_at | boston_time }}
                     </a>
                     with {{ item.tutor_name }}
@@ -44,7 +66,7 @@
             {% endfor %}
         </ul>
     {% else %}
-        <p>No upcoming sessions. <a href="{{ url_for('tutors') }}">Find a tutor</a></p>
+        <p>No upcoming sessions. <a class="text-link" href="{{ url_for('tutors') }}">Find a tutor</a></p>
     {% endif %}
 
     {# id="my-tutors" marks where this section starts, so the page can link to it and tests can find it. #}
@@ -85,7 +107,7 @@
         <ul class="session-list">
             {% for item in past %}
                 <li>
-                    <a href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
+                    <a class="text-link" href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
                         {{ item.start_at | boston_time }}
                     </a>
                     with {{ item.tutor_name }}
@@ -108,7 +130,7 @@
         <ul class="session-list muted">
             {% for item in cancelled %}
                 <li>
-                    <a href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
+                    <a class="text-link" href="{{ url_for('session_detail', student_id=student.id, session_id=item.id) }}">
                         {{ item.start_at | boston_time }}
                     </a>
                     with {{ item.tutor_name }}
@@ -149,5 +171,5 @@
         </ul>
     {% endif %}
 
-    <p><a href="{{ url_for('tutors') }}">Find a tutor</a> · <a href="{{ url_for('account') }}">Account</a></p>
+    <p><a class="text-link" href="{{ url_for('tutors') }}">Find a tutor</a> · <a class="text-link" href="{{ url_for('account') }}">Account</a></p>
 {% endblock %}

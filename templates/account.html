@@ -77,12 +77,12 @@
             <p class="muted">A link code is active until {{ my_code_expires | boston_time }}.</p>
             <form class="inline-form" method="post" action="{{ url_for('cancel_link_code', student_id=me.id) }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <button type="submit">Cancel the code</button>
+                <button type="submit" class="outline-button">Cancel the code</button>
             </form>
         {% endif %}
         <form class="inline-form" method="post" action="{{ url_for('make_link_code', student_id=me.id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <button type="submit">{% if my_code_expires %}Create a new link code{% else %}Create a link code{% endif %}</button>
+            <button type="submit" class="outline-button">{% if my_code_expires %}Create a new link code{% else %}Create a link code{% endif %}</button>
         </form>
         <p class="muted">A parent enters the code to manage tutoring for this account. Sessions and packages stay here.</p>
     {% endif %}
@@ -113,7 +113,7 @@
                         {% if child.no_login %}
                             <form class="inline-form child-action" method="post" action="{{ url_for('make_link_code', student_id=child.id) }}">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                                <button type="submit">Invite another parent</button>
+                                <button type="submit" class="outline-button">Invite another parent</button>
                             </form>
                             {% if child.code_expires %}
                                 <span class="muted">Code active until {{ child.code_expires | boston_time }}</span>
@@ -121,7 +121,7 @@
                             {# A setup code lets the child set up their own login on the same account. #}
                             <form class="inline-form child-action" method="post" action="{{ url_for('make_setup_code', student_id=child.id) }}">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                                <button type="submit">Set up a login for {{ child.first_name }}</button>
+                                <button type="submit" class="outline-button">Set up a login for {{ child.first_name }}</button>
                             </form>
                             {% if child.setup_expires %}
                                 <span class="muted">Setup code active until {{ child.setup_expires | boston_time }}</span>
@@ -137,19 +137,19 @@
             <p class="muted">No children added yet.</p>
         {% endif %}
         {% if can_add_child %}
-            <p><a href="{{ url_for('add_child') }}">Add a child</a></p>
-            <p><a href="{{ url_for('link_child') }}">Link an existing child</a>
+            <p><a class="text-link" href="{{ url_for('add_child') }}">Add a child</a></p>
+            <p><a class="text-link" href="{{ url_for('link_child') }}">Link an existing child</a>
                <span class="muted">(a child who already has an account)</span></p>
         {% endif %}
     {% endif %}
 
     {# Everyone who can log in can change their password and end their other logins. #}
     <h2>Sign-in and security</h2>
-    <p><a href="{{ url_for('change_password') }}">Change password</a></p>
+    <p><a class="text-link" href="{{ url_for('change_password') }}">Change password</a></p>
     {# A POST form with a CSRF token, like Log out, so another website cannot trigger it. #}
     <form class="inline-form" method="post" action="{{ url_for('logout_others') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <button type="submit">Log out everywhere else</button>
+        <button type="submit" class="outline-button">Log out everywhere else</button>
     </form>
     <p class="muted">Logs out every other browser and device, without changing the password.</p>
 {% endblock %}
