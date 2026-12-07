@@ -94,10 +94,15 @@
             <ul class="child-list">
                 {% for child in children %}
                     <li>
-                        {{ child.first_name }} {{ child.last_name }}
-                        {% if child.graduation_year %}
-                            <span class="muted">· Class of {{ child.graduation_year }}</span>
-                        {% endif %}
+                        {# The name sits on its own line, and the actions get a row of their own underneath. #}
+                        <div class="child-name">
+                            {{ child.first_name }} {{ child.last_name }}
+                            {% if child.graduation_year %}
+                                <span class="muted">· Class of {{ child.graduation_year }}</span>
+                            {% endif %}
+                        </div>
+                        {# child-actions lines the links and buttons up left to right and wraps them on a narrow screen. #}
+                        <div class="child-actions">
                         {# Each child's dashboard: sessions and packages (milestone 6). The page checks can_act_for. #}
                         <a class="child-action" href="{{ url_for('student_dashboard', student_id=child.id) }}">Dashboard</a>
                         {# The child's id is in the address. That page checks can_act_for before showing anything. #}
@@ -124,6 +129,7 @@
                         {% endif %}
                         {# A confirm page comes first, and explains when this is not allowed. #}
                         <a class="child-action" href="{{ url_for('stop_managing', student_id=child.id) }}">Stop managing</a>
+                        </div>
                     </li>
                 {% endfor %}
             </ul>
