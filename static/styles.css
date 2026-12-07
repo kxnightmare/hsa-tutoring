@@ -536,6 +536,8 @@ body {
 /* The "Change answers" link beside each child, pushed to the right. */
 .child-action {
     float: right;
+    /* Space on the left keeps two links floated side by side from running together. */
+    margin-left: 1rem;
     color: #a51c30;
 }
 
